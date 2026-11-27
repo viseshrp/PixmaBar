@@ -1,0 +1,593 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+import PixmaCore
+
+/// Full-fledged Print Studio with live WYSIWYG page/margin preview, non-destructive Preflight Dry-Run,
+/// mandatory explicit Print Confirmation Sheet (zero accidental printing!), and Advanced Print controls hidden behind toggle.
+public struct PrintStudioView: View {
+    @Bindable public var store: PrinterStore
+    @State private var isDropTargeted: Bool = false
+
+    public init(store: PrinterStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        GeometryReader { geo in
+            if geo.size.width >= 640 {
+                HSplitView {
+                    previewPane
+                        .frame(
+                            minWidth: 320,
+                            idealWidth: max(360, geo.size.width - 330),
+                            maxWidth: .infinity,
+                            maxHeight: .infinity
+                        )
+
+                    ScrollView {
+                        controlsContent
+                            .padding(16)
+                    }
+                    .frame(minWidth: 280, idealWidth: 320, maxWidth: 390, maxHeight: .infinity)
+                }
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        previewPane
+                            .frame(height: max(300, min(420, geo.size.height * 0.50)))
+                        Divider()
+                        controlsContent
+                            .padding(16)
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $store.showPrintConfirmSheet) {
+            printConfirmationSheet
+        }
+        .onChange(of: store.printSettings) { _, _ in
+            store.preflightResult = nil
+            store.updatePrintPreview()
+        }
+        .onChange(of: store.blackAndWhiteOnlyMode) { _, _ in
+            store.preflightResult = nil
+            store.updatePrintPreview()
+        }
+    }
+
+    // MARK: - Left: WYSIWYG Paper Preview & Drop Zone
+
+    private var previewPane: some View {
+        VStack(spacing: 12) {
+            // Document Header Bar
+            Group {
+                if let src = store.printSource {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            previewTitle(src.displayName)
+                            Spacer(minLength: 6)
+                            previewPaginationAndPicker
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            previewTitle(src.displayName)
+                            FlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
+                                previewPaginationAndPicker
+                            }
+                        }
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        Text("Print Preview")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 6)
+                        Button("Open File…") { openFilePicker() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+
+            // Canvas / Drop Zone
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color.primary.opacity(isDropTargeted ? 0.08 : 0.035))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(
+                                isDropTargeted ? Color.accentColor : Color.primary.opacity(0.08),
+                                style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1, dash: store.printSource == nil ? [6, 5] : [])
+                            )
+                    )
+
+                if let img = store.printPreviewImage {
+                    let ptSize = store.printSettings.mediaSize.sizeInPoints
+                    let aspect = ptSize.width / max(1, ptSize.height)
+                    ZStack {
+                        Image(nsImage: img)
+                            .resizable()
+                            .aspectRatio(aspect, contentMode: .fit)
+                            .background(Color.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                            .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+                            .overlay {
+                                if !store.printSettings.effectiveBorderless {
+                                    // Subtle dashed printable-area guide
+                                    GeometryReader { g in
+                                        let d = store.printSettings.mediaSize.dimensionsHundredthsMM
+                                        let m = store.printSettings.mediaSize.standardMarginsHundredthsMM
+                                        let l = g.size.width * CGFloat(m.left) / CGFloat(d.x)
+                                        let r = g.size.width * CGFloat(m.right) / CGFloat(d.x)
+                                        let t = g.size.height * CGFloat(m.top) / CGFloat(d.y)
+                                        let b = g.size.height * CGFloat(m.bottom) / CGFloat(d.y)
+                                        Rectangle()
+                                            .strokeBorder(Color.accentColor.opacity(0.38), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                                            .padding(EdgeInsets(top: t, leading: l, bottom: b, trailing: r))
+                                    }
+                                }
+                            }
+
+                        if store.isRenderingPreview {
+                            ProgressView()
+                                .controlSize(.regular)
+                                .padding(12)
+                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+                    .padding(22)
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "arrow.down.doc")
+                            .font(.system(size: 34, weight: .light))
+                            .foregroundStyle(.secondary)
+                        Text("Drop a PDF, Image, or Text File Here")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Supports PDF, PNG, JPEG, HEIC, TIFF, and plain text.\nEverything rasterizes locally at 600 DPI — nothing prints until you confirm.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Choose File…") { openFilePicker() }
+                            .buttonStyle(.borderedProminent)
+                            .padding(.top, 4)
+                    }
+                    .padding(20)
+                }
+            }
+            .padding(.horizontal, 18)
+            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                guard let first = providers.first else { return false }
+                _ = first.loadObject(ofClass: URL.self) { url, _ in
+                    if let url {
+                        Task { @MainActor in
+                            store.loadPrintDocument(url: url)
+                        }
+                    }
+                }
+                return true
+            }
+
+            // Status / Preflight Footer Bar
+            if let banner = store.printStatusBanner {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: banner.contains("error") || banner.contains("failed") ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
+                        .foregroundStyle(banner.contains("error") || banner.contains("failed") ? PixmaTheme.dangerRed : PixmaTheme.okGreen)
+                        .padding(.top, 1)
+                    Text(banner)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 12)
+            } else {
+                Spacer().frame(height: 10)
+            }
+        }
+    }
+
+    private func previewTitle(_ name: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "doc.fill")
+                .foregroundStyle(Color.accentColor)
+            Text(name)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+
+    @ViewBuilder
+    private var previewPaginationAndPicker: some View {
+        if store.printTotalPages > 1 {
+            HStack(spacing: 6) {
+                Button {
+                    store.printPreviewPageIndex = max(0, store.printPreviewPageIndex - 1)
+                    store.updatePrintPreview()
+                } label: {
+                    Image(systemName: "chevron.left")
+                }
+                .disabled(store.printPreviewPageIndex <= 0)
+
+                Text("Page \(store.printPreviewPageIndex + 1) of \(store.printTotalPages)")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Button {
+                    store.printPreviewPageIndex = min(store.printTotalPages - 1, store.printPreviewPageIndex + 1)
+                    store.updatePrintPreview()
+                } label: {
+                    Image(systemName: "chevron.right")
+                }
+                .disabled(store.printPreviewPageIndex >= store.printTotalPages - 1)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        Button("Choose Another…") { openFilePicker() }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    // MARK: - Right: Print Controls & Safety Confirmation
+
+    private var controlsContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Essential Settings Card
+            GlassCard(padding: 14) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("PRINT SETTINGS")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .tracking(0.7)
+                        .foregroundStyle(.secondary)
+
+                    if store.blackAndWhiteOnlyMode {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "circle.lefthalf.filled")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(PixmaTheme.okGreen)
+                                .padding(.top, 1)
+                            Text("B&W Only Mode active — locked to PG-245 Black, Plain Paper, standard margins.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            Button("Unlock") {
+                                store.blackAndWhiteOnlyMode = false
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11, weight: .semibold))
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(8)
+                        .background(PixmaTheme.okGreen.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    LabeledControl("Paper Size") {
+                        Picker("Paper Size", selection: $store.printSettings.mediaSize) {
+                            ForEach(MediaSizePreset.allCases) { size in
+                                Text(size.displayName).tag(size)
+                            }
+                        }
+                    }
+
+                    Toggle(isOn: $store.printSettings.borderless) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Borderless Printing")
+                                .font(.system(size: 12.5))
+                                .fixedSize(horizontal: false, vertical: true)
+                            if store.blackAndWhiteOnlyMode {
+                                Text("Disabled in B&W Only Mode (borderless pulls color ink)")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else if !store.printSettings.mediaSize.supportsBorderless {
+                                Text("Available on Letter, A4, 4×6, 5×7, 8×10")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .disabled(store.blackAndWhiteOnlyMode || !store.printSettings.mediaSize.supportsBorderless)
+
+                    LabeledControl("Color Mode") {
+                        Picker("Color Mode", selection: $store.printSettings.colorMode) {
+                            ForEach(PrintColorMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .disabled(store.blackAndWhiteOnlyMode)
+                    }
+
+                    if !store.blackAndWhiteOnlyMode,
+                       !store.printSettings.colorMode.rendersGrayscale,
+                       let colorInk = store.telemetry.colorCartridge, colorInk.isLow {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11))
+                                .padding(.top, 1)
+                            Text("Color (\(colorInk.modelPartNumber ?? "CL-246")) is at \(colorInk.levelPercent)%.")
+                                .font(.system(size: 11))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            Button("Use B&W") {
+                                store.printSettings.colorMode = .monochrome
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11, weight: .semibold))
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(PixmaTheme.warnAmber)
+                        .padding(8)
+                        .background(PixmaTheme.warnAmber.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    LabeledControl("Quality") {
+                        Picker("Quality", selection: $store.printSettings.quality) {
+                            ForEach(PrintQuality.allCases) { q in
+                                Text(q.displayName).tag(q)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    LabeledControl("Media Type") {
+                        Picker("Media Type", selection: $store.printSettings.mediaType) {
+                            ForEach(PrintMediaType.allCases) { mt in
+                                if store.blackAndWhiteOnlyMode && mt == .photographic {
+                                    EmptyView()
+                                } else {
+                                    Text(mt.displayName).tag(mt)
+                                }
+                            }
+                        }
+                    }
+
+                    LabeledControl("Scaling") {
+                        Picker("Scaling", selection: $store.printSettings.scaling) {
+                            ForEach(PrintScalingMode.allCases) { sc in
+                                Text(sc.displayName).tag(sc)
+                            }
+                        }
+                    }
+
+                    HStack {
+                        Text("Copies")
+                            .font(.system(size: 12.5))
+                        Spacer(minLength: 6)
+                        Stepper(
+                            "\(store.printSettings.clampedCopies)",
+                            value: $store.printSettings.copies,
+                            in: 1...99
+                        )
+                        .monospacedDigit()
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    if store.printTotalPages > 1 {
+                        HStack(spacing: 8) {
+                            Text("Pages")
+                                .font(.system(size: 12.5))
+                            Spacer(minLength: 4)
+                            TextField("From", value: Binding(
+                                get: { store.printSettings.pageRangeStart ?? 1 },
+                                set: { store.printSettings.pageRangeStart = max(1, min($0, store.printTotalPages)) }
+                            ), format: .number)
+                            .frame(width: 48)
+                            .textFieldStyle(.roundedBorder)
+                            Text("to").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                            TextField("To", value: Binding(
+                                get: { store.printSettings.pageRangeEnd ?? store.printTotalPages },
+                                set: { store.printSettings.pageRangeEnd = max(1, min($0, store.printTotalPages)) }
+                            ), format: .number)
+                            .frame(width: 48)
+                            .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                }
+            }
+
+            // ADVANCED PRINT SETTINGS (Hidden behind global Advanced Mode toggle!)
+            if store.showAdvancedFeatures {
+                GlassCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 11) {
+                        Label("ADVANCED PRINT PIPELINE", systemImage: "slider.horizontal.3")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .tracking(0.6)
+                            .foregroundStyle(Color.accentColor)
+
+                        Toggle(isOn: $store.printSettings.reversePageOrder) {
+                            Text("Reverse Page Order (Face-Up Stack)")
+                                .font(.system(size: 12))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Toggle(isOn: $store.printSettings.useIPPS) {
+                            Text("Use Encrypted IPPS (:443 TLSv1.2)")
+                                .font(.system(size: 12))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        LabeledControl("Raster Wire Format") {
+                            Picker("Raster Wire Format", selection: $store.printSettings.rasterFormat) {
+                                ForEach(RasterTransportFormat.allCases) { fmt in
+                                    Text(fmt.displayName).tag(fmt)
+                                }
+                            }
+                        }
+
+                        if let pre = store.preflightResult {
+                            Divider()
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Preflight Verified (No Ink Used)")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(PixmaTheme.okGreen)
+                                Text("Format: \(pre.formatUsed) · \(pre.pixelWidth)×\(pre.pixelHeight) px")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text("Payload: \(ByteCountFormatter.string(fromByteCount: Int64(pre.payloadBytes), countStyle: .file)) (\(pre.pageCount)p)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text("IPP Validate-Job: \(String(format: "0x%04x", pre.ippValidationStatus)) (\(pre.ippValidationMessage))")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Action Buttons: Preflight Dry-Run + Consent-Gated Print
+            VStack(spacing: 8) {
+                Button {
+                    Task { await store.runPrintPreflight() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if store.isPreflightingPrint {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "checkmark.shield")
+                        }
+                        Text("Dry-Run Preflight (Validate Only)")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .disabled(store.printSource == nil || store.selectedPrinter == nil || store.isPreflightingPrint || store.isSubmittingPrint)
+
+                Button {
+                    store.showPrintConfirmSheet = true
+                } label: {
+                    HStack(spacing: 6) {
+                        if store.isSubmittingPrint {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "printer.fill")
+                        }
+                        Text("Review & Print…")
+                            .fontWeight(.semibold)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(store.printSource == nil || store.selectedPrinter == nil || store.isSubmittingPrint)
+            }
+        }
+    }
+
+    // MARK: - Mandatory Explicit Print Confirmation Modal
+
+    private var printConfirmationSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "printer.filled.and.paper")
+                    .font(.system(size: 28))
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Confirm Print Job")
+                        .font(.system(size: 17, weight: .bold))
+                    Text("Verify settings before sending ink to \(store.selectedPrinter?.model ?? "Canon MX490").")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            GlassCard(padding: 12) {
+                VStack(alignment: .leading, spacing: 7) {
+                    confirmRow("Document", store.printSource?.displayName ?? "—")
+                    confirmRow("Printer", "\(store.selectedPrinter?.model ?? "—") (\(store.selectedPrinter?.preferredAddress ?? ""))")
+                    confirmRow("Paper", "\(store.printSettings.mediaSize.displayName)\(store.printSettings.effectiveBorderless ? " · Borderless" : "")")
+                    confirmRow("Color & Quality", "\(store.printSettings.colorMode.displayName) · \(store.printSettings.quality.displayName) (600 DPI)")
+                    confirmRow("Copies & Order", "\(store.printSettings.clampedCopies) cop\(store.printSettings.clampedCopies == 1 ? "y" : "ies") · \(store.printSettings.reversePageOrder ? "Reverse" : "Standard")")
+                }
+            }
+
+            if !store.printSettings.colorMode.rendersGrayscale,
+               let colorInk = store.telemetry.colorCartridge, colorInk.isLow {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(PixmaTheme.warnAmber)
+                        .padding(.top, 1)
+                    Text("Color cartridge (\(colorInk.modelPartNumber ?? "CL-246")) is at \(colorInk.levelPercent)%. Consider switching to Black & White before printing.")
+                        .font(.system(size: 11.5))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(PixmaTheme.warnAmber.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                Button("Cancel") {
+                    store.showPrintConfirmSheet = false
+                }
+                .keyboardShortcut(.cancelAction)
+                .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 8)
+
+                FlowLayout(horizontalSpacing: 8, verticalSpacing: 8, alignment: .trailing) {
+                    if !store.printSettings.colorMode.rendersGrayscale,
+                       store.telemetry.colorCartridge?.isLow == true {
+                        Button("Switch to B&W & Print") {
+                            store.printSettings.colorMode = .monochrome
+                            Task { await store.executeConfirmedPrint() }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    Button("Confirm & Print") {
+                        Task { await store.executeConfirmedPrint() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding(22)
+        .frame(minWidth: 460, idealWidth: 500, maxWidth: 560)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func confirmRow(_ label: String, _ value: String) -> some View {
+        HStack(spacing: 10) {
+            Text(label)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: true, vertical: false)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.system(size: 12, weight: .semibold))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+
+    private func openFilePicker() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.pdf, .image, .plainText]
+        if panel.runModal() == .OK, let url = panel.url {
+            store.loadPrintDocument(url: url)
+        }
+    }
+}

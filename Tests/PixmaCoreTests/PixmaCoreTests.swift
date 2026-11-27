@@ -1,0 +1,407 @@
+import Foundation
+import Testing
+@testable import PixmaCore
+
+@Suite("IPP Codec & MX490 Safety Guards")
+struct IPPCodecTests {
+    @Test("Round-trip IPP request builder & response parser with nested media-col")
+    func testIPPBuilderAndParser() throws {
+        var builder = IPPRequestBuilder(operation: .validateJob, requestID: 42)
+        builder.beginGroup(.operationAttributes)
+        builder.addString(.charset, name: "attributes-charset", value: "utf-8")
+        builder.addString(.naturalLanguage, name: "attributes-natural-language", value: "en")
+        builder.addString(.uri, name: "printer-uri", value: "ipp://192.0.2.50:631/ipp/print")
+        builder.addString(.mimeMediaType, name: "document-format", value: "image/urf")
+        builder.beginGroup(.jobAttributes)
+        builder.addInteger("copies", value: 2)
+        builder.addMediaCol(xDimension: 21590, yDimension: 27940, leftMargin: 640, rightMargin: 630, topMargin: 500, bottomMargin: 500)
+        let bytes = builder.finish()
+
+        // Replace operation code (0x0004) with status code (0x0000) to parse via IPPParser
+        var responseBytes = bytes
+        responseBytes[2] = 0x00
+        responseBytes[3] = 0x00
+
+        let parsed = try IPPParser.parse(responseBytes)
+        #expect(parsed.versionMajor == 2)
+        #expect(parsed.versionMinor == 0)
+        #expect(parsed.statusCode == 0x0000)
+        #expect(parsed.isSuccess)
+        #expect(parsed.requestID == 42)
+        #expect(parsed.operationGroup?.firstString("document-format") == "image/urf")
+        #expect(parsed.jobGroups.first?.firstInt("copies") == 2)
+
+        if case .collection(let mc) = parsed.jobGroups.first?.attributes["media-col"]?.first {
+            #expect(mc["media-left-margin"]?.first?.intValue == 640)
+            #expect(mc["media-right-margin"]?.first?.intValue == 630)
+            if case .collection(let sz) = mc["media-size"]?.first {
+                #expect(sz["x-dimension"]?.first?.intValue == 21590)
+                #expect(sz["y-dimension"]?.first?.intValue == 27940)
+            } else {
+                Issue.record("Missing nested media-size collection")
+            }
+        } else {
+            Issue.record("Missing media-col collection")
+        }
+    }
+
+    @Test("MX490 firmware hang guards reject application/pdf, image/png, and copies >= 100")
+    func testMX490SafetyGuards() {
+        let client = IPPClient()
+        let okSettings = PrintJobSettings()
+
+        #expect(throws: IPPCodecError.self) {
+            try client.enforceMX490SafetyGuards(settings: okSettings, documentFormat: "application/pdf")
+        }
+        #expect(throws: IPPCodecError.self) {
+            try client.enforceMX490SafetyGuards(settings: okSettings, documentFormat: "image/png")
+        }
+
+        var badCopies = PrintJobSettings()
+        badCopies.copies = 100
+        #expect(throws: IPPCodecError.self) {
+            try client.enforceMX490SafetyGuards(settings: badCopies, documentFormat: "image/urf")
+        }
+
+        #expect(throws: Never.self) {
+            try client.enforceMX490SafetyGuards(settings: okSettings, documentFormat: "image/urf")
+            try client.enforceMX490SafetyGuards(settings: okSettings, documentFormat: "image/jpeg")
+        }
+    }
+}
+
+@Suite("Apple Raster (UNIRAST / image/urf) Bit-Exact Verification")
+struct URFRasterEncoderTests {
+    @Test("RGB24 UNIRAST header matches Apple rastertourf (duplex=0x01) and inverted PackBits round-trips losslessly")
+    func testRGB24RoundTripAndHeader() throws {
+        let width = 8
+        let height = 5
+        // Row 0: 4 distinct pixels (Red, Green, Blue, Yellow) + 4 white pixels (exercises literal + EOL white!)
+        let row0: [UInt8] = [
+            0xFF, 0x00, 0x00,  0x00, 0xFF, 0x00,  0x00, 0x00, 0xFF,  0xFF, 0xFF, 0x00,
+            0xFF, 0xFF, 0xFF,  0xFF, 0xFF, 0xFF,  0xFF, 0xFF, 0xFF,  0xFF, 0xFF, 0xFF,
+        ]
+        // Row 1 & 2: identical solid dark gray (exercises vertical line repeat + horizontal RLE repeat!)
+        let rowGray = Array(repeating: [UInt8]([0x22, 0x33, 0x44]), count: width).flatMap { $0 }
+        // Row 3 & 4: pure white rows (exercises vertical repeat + 0x80 white line!)
+        let rowWhite = [UInt8](repeating: 0xFF, count: width * 3)
+
+        var rawPixels = Data()
+        rawPixels.append(contentsOf: row0)
+        rawPixels.append(contentsOf: rowGray)
+        rawPixels.append(contentsOf: rowGray)
+        rawPixels.append(contentsOf: rowWhite)
+        rawPixels.append(contentsOf: rowWhite)
+
+        let encoded = try URFRasterEncoder.encode(pages: [
+            .init(width: width, height: height, dpi: 600, isGrayscale: false, qualityByte: 4, pixels: rawPixels)
+        ])
+
+        // Verify exact Apple UNIRAST file & page header bytes
+        #expect(encoded.prefix(8) == URFRasterEncoder.magic)
+        #expect(encoded[12] == 24)    // bpp = 24
+        #expect(encoded[13] == 1)     // sRGB
+        #expect(encoded[14] == 1)     // duplex = 1 (No Duplex, verified against Apple rastertourf!)
+        #expect(encoded[15] == 4)     // quality = Normal (4)
+
+        // Verify inverted PackBits literal code for Row 0:
+        // byte 44 = lineRepeatMinus1 (0), byte 45 = 257 - 4 = 253 (0xFD) for 4 distinct RGB pixels!
+        #expect(encoded[44] == 0x00)
+        #expect(encoded[45] == 0xFD)
+
+        // Full decode round-trip must reproduce every single pixel byte identically
+        let decoded = try URFRasterEncoder.decode(encoded)
+        #expect(decoded.count == 1)
+        #expect(decoded[0].width == width)
+        #expect(decoded[0].height == height)
+        #expect(decoded[0].dpi == 600)
+        #expect(decoded[0].duplex == 1)
+        #expect(decoded[0].pixels == rawPixels)
+    }
+
+    @Test("Gray8 (W8) UNIRAST round-trips losslessly")
+    func testGray8RoundTrip() throws {
+        let width = 16
+        let height = 4
+        var raw = Data()
+        for y in 0..<height {
+            for x in 0..<width {
+                raw.append(UInt8((x * 13 + y * 31) % 256))
+            }
+        }
+        let encoded = try URFRasterEncoder.encode(pages: [
+            .init(width: width, height: height, dpi: 600, isGrayscale: true, qualityByte: 5, pixels: raw)
+        ])
+        #expect(encoded[12] == 8)   // bpp = 8
+        #expect(encoded[13] == 0)   // sGray (W8)
+        #expect(encoded[14] == 1)   // duplex = 1
+        let decoded = try URFRasterEncoder.decode(encoded)
+        #expect(decoded[0].pixels == raw)
+    }
+
+    @Test("DocumentRasterizer converts a PDF into valid 600 DPI UNIRAST (image/urf) payload")
+    func testPDFToURFRasterizer() throws {
+        let tmpPDF = FileManager.default.temporaryDirectory.appendingPathComponent("pixmabar_test_\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: tmpPDF) }
+        let pdfBytes = """
+        %PDF-1.4
+        1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+        2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+        3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 288 432] /Contents 4 0 R >> endobj
+        4 0 obj << /Length 33 >> stream
+        0.1 0.5 0.9 rg 20 20 80 80 re f
+        endstream endobj
+        xref
+        0 5
+        0000000000 65535 f 
+        0000000009 00000 n 
+        0000000058 00000 n 
+        0000000115 00000 n 
+        0000000198 00000 n 
+        trailer << /Size 5 /Root 1 0 R >>
+        startxref
+        281
+        %%EOF
+        """
+        try Data(pdfBytes.utf8).write(to: tmpPDF)
+
+        var settings = PrintJobSettings()
+        settings.mediaSize = .photo4x6
+        settings.borderless = true
+        settings.colorMode = .color
+        settings.quality = .normal
+
+        let payload = try DocumentRasterizer.buildPrintPayload(source: .pdf(tmpPDF), settings: settings)
+        #expect(payload.mimeType == "image/urf")
+        #expect(payload.pageCount == 1)
+        #expect(payload.pixelWidth == 2400)
+        #expect(payload.pixelHeight == 3600)
+        #expect(payload.data.prefix(8) == URFRasterEncoder.magic)
+
+        let decoded = try URFRasterEncoder.decode(payload.data)
+        #expect(decoded.count == 1)
+        #expect(decoded[0].width == 2400)
+        #expect(decoded[0].height == 3600)
+        #expect(decoded[0].duplex == 1)
+    }
+}
+
+@Suite("Canon BJNP & WSD Parsers (Real Captured MX490 Payloads)")
+struct BJNPAndWSDParserTests {
+    @Test("BJNP 0x20 packet with non-UTF8 0x81 header parses CL-246 / PG-245 BSCCe telemetry")
+    func testBJNPStatusParsing() throws {
+        let xml = """
+        <?xml version="1.0" encoding="utf-8" ?>
+        <cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/" xmlns:cijn="http://www.canon.com/ns/wdp/2008/01/print/">
+          <ivec:contents>
+            <ivec:operation>GetStatusResponse</ivec:operation>
+            <ivec:param_set servicetype="print">
+              <ivec:response>OK</ivec:response>
+              <ivec:status>idle</ivec:status>
+              <ivec:status_detail>MarkerSupplyAttention</ivec:status_detail>
+              <cijn:IJPrinterStatus>
+                <cijn:Name>BSCCe</cijn:Name>
+                <cijn:ReadData><![CDATA[BST:04;CHD:CL,BK;CTK:CL,LLOW,/,BK,SET;CIR:CL=000,BK=060;DJS:NO;DBS:NO;DWS:1499;DOC:4,00,NO;TCA:CL,AC,/,BK,AC;TNI:CL,CL-246<Color>,/,BK,PG-245<Black>;]]></cijn:ReadData>
+              </cijn:IJPrinterStatus>
+              <ivec:current_support_code/>
+              <ivec:currentpapertype physicalinputbin="inputbin_p1"/>
+            </ivec:param_set>
+          </ivec:contents>
+        </cmd>
+        """
+        // Construct actual 16-byte BJNP response header with byte 4 = 0x81 (non-UTF8!)
+        var pkt = BJNPClient.buildHeader(deviceType: 0x81, command: 0x20, sequence: 0, sessionID: 0, payloadLength: UInt32(xml.utf8.count))
+        pkt.append(Data(xml.utf8))
+
+        let snap = try BJNPClient.parseGetStatusPacket(pkt)
+        #expect(snap.status == "idle")
+        #expect(snap.warningCode == "1499")
+        #expect(snap.isCoverOpen == false)
+        #expect(snap.inputBin == "inputbin_p1")
+        #expect(snap.cartridges.count == 2)
+
+        let cl = snap.cartridges.first(where: { $0.slotCode == "CL" })
+        let bk = snap.cartridges.first(where: { $0.slotCode == "BK" })
+        #expect(cl?.modelPartNumber == "CL-246")
+        #expect(cl?.levelPercent == 0)
+        #expect(cl?.health == .veryLow)
+        #expect(bk?.modelPartNumber == "PG-245")
+        #expect(bk?.levelPercent == 60)
+        #expect(bk?.health == .ok)
+    }
+
+    @Test("WSD MTOM multipart/related extracts binary JPEG cleanly & detects ADF exhaustion fault")
+    func testWSDMTOMAndFaults() throws {
+        let fakeJPEG = Data([0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x10, 0x45, 0x78, 0x69, 0x66, 0xFF, 0xD9])
+        let boundary = "canon-mtom-boundary-123"
+        var mtom = Data()
+        mtom.append(Data("--\(boundary)\r\nContent-Type: application/xop+xml;charset=UTF-8\r\n\r\n<soap:Envelope><xop:Include href=\"cid:img1\"/></soap:Envelope>\r\n".utf8))
+        mtom.append(Data("--\(boundary)\r\nContent-Type: image/jpeg\r\nContent-Transfer-Encoding: binary\r\nContent-ID: <img1>\r\n\r\n".utf8))
+        mtom.append(fakeJPEG)
+        mtom.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        let extracted = try WSDClient.extractBinaryFromMTOM(
+            data: mtom,
+            contentTypeHeader: "multipart/related; type=\"application/xop+xml\"; boundary=\"\(boundary)\""
+        )
+        #expect(extracted == fakeJPEG)
+
+        let faultXML = """
+        <soap:Envelope><soap:Body><soap:Fault>
+          <soap:Code><soap:Subcode><soap:Value>wscn:ClientErrorNoImagesAvailable</soap:Value></soap:Subcode></soap:Code>
+          <soap:Reason><soap:Text xml:lang="en">No images available</soap:Text></soap:Reason>
+        </soap:Fault></soap:Body></soap:Envelope>
+        """
+        #expect(throws: WSDError.self) {
+            try WSDClient.throwIfFault(faultXML)
+        }
+    }
+
+    @Test("ScanJobSettings strictly clamps out-of-bounds dimensions against MX490 silent clamping")
+    func testScanRegionClamping() {
+        var s = ScanJobSettings()
+        s.source = .platen
+        s.regionPreset = .custom
+        s.xOffsetThousandths = 0
+        s.yOffsetThousandths = 0
+        s.widthThousandths = 99999
+        s.heightThousandths = 99999
+        let clamped = s.clampedRegion(using: .mx490Default)
+        #expect(clamped.w == 8500)
+        #expect(clamped.h == 11680)
+
+        s.source = .adf
+        let clampedADF = s.clampedRegion(using: .mx490Default)
+        #expect(clampedADF.w == 8500)
+        #expect(clampedADF.h == 14000)
+    }
+
+    @Test("WS-Eventing push SOAP parser decodes PrinterStatusSummaryEvent and JobStatusEvent")
+    func testWSDPushEventParsing() {
+        let pushXML = """
+        <soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"
+                       xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing"
+                       xmlns:wprt="http://schemas.microsoft.com/windows/2006/08/wdp/print">
+          <soap:Header>
+            <wsa:Action>http://schemas.microsoft.com/windows/2006/08/wdp/print/PrinterStatusSummaryEvent</wsa:Action>
+          </soap:Header>
+          <soap:Body>
+            <wprt:PrinterStatusSummaryEvent>
+              <wprt:StatusSummary>
+                <wprt:PrinterState>Processing</wprt:PrinterState>
+                <wprt:PrinterPrimaryStateReason>MarkerSupplyLow</wprt:PrinterPrimaryStateReason>
+              </wprt:StatusSummary>
+            </wprt:PrinterStatusSummaryEvent>
+          </soap:Body>
+        </soap:Envelope>
+        """
+        let ev = WSDEventSubscriber.parsePushSOAPEvent(pushXML)
+        #expect(ev.source == "Print")
+        #expect(ev.action == "PrinterStatusSummaryEvent")
+        #expect(ev.state == "Processing")
+        #expect(ev.stateReason == "MarkerSupplyLow")
+        #expect(ev.summary.contains("Processing"))
+    }
+}
+
+@Suite("Canon Remote UI (/rui/*.cgi) Parsers & Validation")
+struct RemoteUIClientTests {
+    @Test("Parses live MX490 LAN, Utilities, AirPrint, Firmware, Security, TLS, and Cloud XML responses")
+    func testRemoteUIXMLParsers() throws {
+        let lanXML = """
+        <?xml version="1.0" ?><response><CONFIRM_LAN_SETTINGS><CONNECT_TYPE>WIRELESS_IPV4V6</CONNECT_TYPE><MAC_ADD>AA-BB-CC-11-22-33</MAC_ADD><IPV4_ADD>192.0.2.50</IPV4_ADD><IPV4_MASK>255.255.255.0</IPV4_MASK><IPV4_GATEWAY>192.0.2.1</IPV4_GATEWAY><IPV6_ADD>FE80:0000:0000:0000:A8BB:CCFF:FE11:2233</IPV6_ADD><IPV6_LENGTH>64</IPV6_LENGTH><SSID>Home-WiFi-5G</SSID><LAN_SECURITY>WPA2_AES</LAN_SECURITY><SIGNAL_STRENGTH>100</SIGNAL_STRENGTH><LINK_QUALITY>100</LINK_QUALITY><TRANSMISSION>150</TRANSMISSION></CONFIRM_LAN_SETTINGS></response>
+        """
+        let lan = RemoteUIClient.parseLANSettings(lanXML)
+        #expect(lan.ssid == "Home-WiFi-5G")
+        #expect(lan.signalStrength == 100)
+        #expect(lan.linkSpeedMbps == 150)
+        #expect(lan.ipv4Address == "192.0.2.50")
+
+        let utXML = """
+        <?xml version="1.0" ?><response><PAGE_UTILITY><SILENT_MODE>ON</SILENT_MODE><ST_TIME_H>21</ST_TIME_H><ST_TIME_M>0</ST_TIME_M><END_TIME_H>7</END_TIME_H><END_TIME_M>0</END_TIME_M><POWER_SAVE_ON>0</POWER_SAVE_ON><POWER_SAVE_OFF>1</POWER_SAVE_OFF><POWER_SAVE_TIME>240</POWER_SAVE_TIME><DRY_LEVEL>3</DRY_LEVEL><PAPER_GAP>0</PAPER_GAP><DETECT_PAPER_WIDTH>1</DETECT_PAPER_WIDTH><DETECT_MEDIAINFO_MISMATCH>0</DETECT_MEDIAINFO_MISMATCH></PAGE_UTILITY><RESULT>RD_PAGE_UT</RESULT></response>
+        """
+        let ut = RemoteUIClient.parseUtilitiesSettings(utXML)
+        #expect(ut.quietMode == .on)
+        #expect(ut.autoPowerOffMinutes == .min240)
+        #expect(ut.inkDryingWaitLevel == 3)
+        #expect(ut.preventPaperAbrasion == false)
+
+        let appXML = """
+        <?xml version="1.0" ?><response><PAGE_APP><BONNAME>Canon MX490 series</BONNAME><BONNOTE>Office</BONNOTE><GEOLOC1_NS>1</GEOLOC1_NS><GEOLOC1_TIME>37</GEOLOC1_TIME><GEOLOC2_EW>0</GEOLOC2_EW><GEOLOC2_TIME>122</GEOLOC2_TIME><AAPBATCHSET>1</AAPBATCHSET><DETECT_PAPER_WIDTH>1</DETECT_PAPER_WIDTH></PAGE_APP></response>
+        """
+        let ap = RemoteUIClient.parseAirPrintSettings(appXML)
+        #expect(ap.bonjourName == "Canon MX490 series")
+        #expect(ap.locationNote == "Office")
+        #expect(ap.airPrintEnabled == true)
+        #expect(ap.latDegrees == 37)
+        #expect(ap.lonDegrees == 122)
+
+        let tlsXML = """
+        <?xml version="1.0" ?><response><PAGE_TLS><VERSION>3</VERSION><NUMBER> 00 AD 41</NUMBER><ISSUER>CN=Canon Inkjet Printer</ISSUER><START_DATE>2014:01:01:00:00:00</START_DATE><END_DATE>2033:12:31:23:59:59</END_DATE><SUBJECT>CN=Canon Inkjet Printer</SUBJECT><KEY_BIT>2048</KEY_BIT><HASH> DD 16 09</HASH></PAGE_TLS></response>
+        """
+        let sec = RemoteUIClient.parseSecurity(
+            scopeXML: "<response><PAGE_SECURITY><ADMIN_PW>SET</ADMIN_PW><SCOPE>RUI_NETTOOL</SCOPE></PAGE_SECURITY></response>",
+            restrictionsXML: "<response><PAGE_SECURITY><STATUS>CLEAR</STATUS><COPY>CLEAR</COPY><PRINT>CLEAR</PRINT></PAGE_SECURITY></response>",
+            tlsInfoXML: tlsXML,
+            tlsFoundXML: "<response><PAGE_TLS><CERT_FOUND>0</CERT_FOUND></PAGE_TLS></response>",
+            tlsCsrXML: "<response><PAGE_TLS><CSR_CREATED>0</CSR_CREATED></PAGE_TLS></response>"
+        )
+        #expect(sec.adminPasswordSet == true)
+        #expect(sec.tlsCert.keyBits == "2048")
+        #expect(sec.tlsCert.serialNumber == "00 AD 41")
+    }
+
+    @Test("AirPrint validation enforces Canon MX490 ASCII length & DMS bounds")
+    func testAirPrintValidation() {
+        var bad = RUIAirPrintSettings()
+        bad.bonjourName = " LeadingSpace"
+        #expect(throws: RemoteUIError.self) { try bad.validate() }
+
+        bad.bonjourName = "Canon MX490"
+        bad.locationNote = "WayTooLongLocationStringOver15Chars"
+        #expect(throws: RemoteUIError.self) { try bad.validate() }
+
+        bad.locationNote = "Home Office"
+        #expect(throws: Never.self) { try bad.validate() }
+    }
+
+    @Test("Remote UI write result checker handles RW_POLLING, NO_IDLE busy, BST_STATE=4 attention, LOCKED, and RW_NG")
+    func testWriteResultChecker() throws {
+        let syncOK = try RemoteUIClient.checkWriteResult("<response><RESULT>RW_OK</RESULT></response>", acceptedResults: ["RW_OK"])
+        #expect(syncOK == false)
+
+        let needsPoll = try RemoteUIClient.checkWriteResult("<response><RESULT>RW_POLLING</RESULT><BST_STATE>0</BST_STATE></response>", acceptedResults: ["WR_PAGE_APP"])
+        #expect(needsPoll == true)
+
+        #expect(throws: RemoteUIError.locked) {
+            try RemoteUIClient.checkWriteResult("<response><RESULT>LOCKED</RESULT></response>", acceptedResults: ["RW_OK"])
+        }
+        #expect(throws: RemoteUIError.printerBusy(detail: "NO_IDLE")) {
+            try RemoteUIClient.checkWriteResult("<response><RESULT>RW_NG</RESULT><WARNING_ID>NO_IDLE</WARNING_ID><BST_STATE>2</BST_STATE></response>", acceptedResults: ["RW_OK"])
+        }
+        #expect(throws: RemoteUIError.printerAttentionRequired(warningID: "WARNING_NETWORK_UPDATE_INFO", errDispState: "HTTP_ERR_DISP_DWS_ETC")) {
+            try RemoteUIClient.checkWriteResult("<response><RESULT>RW_NG</RESULT><ERR_DISP_STATE>HTTP_ERR_DISP_DWS_ETC</ERR_DISP_STATE><WARNING_ID>WARNING_NETWORK_UPDATE_INFO</WARNING_ID><BST_STATE>4</BST_STATE></response>", acceptedResults: ["RW_OK"])
+        }
+        #expect(throws: RemoteUIError.self) {
+            try RemoteUIClient.checkWriteResult("<response><RESULT>RW_NG</RESULT><DETAIL>FAX</DETAIL></response>", acceptedResults: ["RW_OK"])
+        }
+    }
+
+    @Test("Printer status XML parser decodes BST_STATE & TLS cert request validation enforces MX490 charset")
+    func testPrinterStatusAndTLSValidation() {
+        let prnXML = "<response><PAGE_PRNINFO><ERR_DISP_STATE>HTTP_ERR_DISP_DWS_ETC</ERR_DISP_STATE><WARNING_ID>WARNING_NETWORK_UPDATE_INFO</WARNING_ID><BST_STATE>4</BST_STATE><BATTERYREST>AC_ON</BATTERYREST><MODE>NORMAL</MODE></PAGE_PRNINFO></response>"
+        let st = RemoteUIClient.parsePrinterStatus(prnXML)
+        #expect(st.bstState == 4)
+        #expect(st.requiresPanelAttention == true)
+        #expect(st.warningID == "WARNING_NETWORK_UPDATE_INFO")
+
+        var req = RUITLSCertRequest()
+        req.commonName = "Invalid Space CN"
+        #expect(throws: RemoteUIError.self) { try req.validate() }
+        req.commonName = "Canon-MX490.local"
+        req.country = "USA"
+        #expect(throws: RemoteUIError.self) { try req.validate() }
+        req.country = "US"
+        #expect(throws: Never.self) { try req.validate() }
+    }
+}

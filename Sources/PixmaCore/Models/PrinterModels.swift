@@ -1,0 +1,859 @@
+import Foundation
+import CoreGraphics
+
+// MARK: - Discovery & Endpoint Models
+
+public struct DiscoveredPrinter: Identifiable, Hashable, Sendable, Codable {
+    public var id: String { uuid.isEmpty ? "\(host):\(ipv4 ?? "")" : uuid }
+    public var name: String
+    public var model: String
+    public var host: String              // e.g. "canon-mx490.local"
+    public var ipv4: String?             // e.g. "192.168.1.50"
+    public var ipv6: String?             // e.g. "fe80::a8bb:ccff:fe11:2233%en0"
+    public var macAddress: String?
+    public var uuid: String
+    public var ippPort: Int
+    public var ippsPort: Int
+    public var httpPort: Int
+    public var bjnpPrintPort: Int
+    public var bjnpScanPort: Int
+    public var ippResourcePath: String   // e.g. "ipp/print"
+    public var adminURL: String?
+    public var supportsColor: Bool
+    public var supportsDuplex: Bool
+    public var supportsScan: Bool
+    public var isManualEntry: Bool
+    public var wsdMetadataURL: String?
+    public var wsdPrintURL: String?
+    public var wsdScanURL: String?
+    public var wsdFaxURL: String?
+    public var servicesFound: Set<String>
+
+    public init(
+        name: String = "Canon MX490 series",
+        model: String = "Canon MX490 series",
+        host: String,
+        ipv4: String? = nil,
+        ipv6: String? = nil,
+        macAddress: String? = nil,
+        uuid: String = "",
+        ippPort: Int = 631,
+        ippsPort: Int = 443,
+        httpPort: Int = 80,
+        bjnpPrintPort: Int = 8611,
+        bjnpScanPort: Int = 8612,
+        ippResourcePath: String = "ipp/print",
+        adminURL: String? = nil,
+        supportsColor: Bool = true,
+        supportsDuplex: Bool = false,
+        supportsScan: Bool = true,
+        isManualEntry: Bool = false,
+        wsdMetadataURL: String? = nil,
+        wsdPrintURL: String? = nil,
+        wsdScanURL: String? = nil,
+        wsdFaxURL: String? = nil,
+        servicesFound: Set<String> = []
+    ) {
+        self.name = name
+        self.model = model
+        self.host = host
+        self.ipv4 = ipv4
+        self.ipv6 = ipv6
+        self.macAddress = macAddress
+        self.uuid = uuid
+        self.ippPort = ippPort
+        self.ippsPort = ippsPort
+        self.httpPort = httpPort
+        self.bjnpPrintPort = bjnpPrintPort
+        self.bjnpScanPort = bjnpScanPort
+        self.ippResourcePath = ippResourcePath
+        self.adminURL = adminURL
+        self.supportsColor = supportsColor
+        self.supportsDuplex = supportsDuplex
+        self.supportsScan = supportsScan
+        self.isManualEntry = isManualEntry
+        self.wsdMetadataURL = wsdMetadataURL
+        self.wsdPrintURL = wsdPrintURL
+        self.wsdScanURL = wsdScanURL
+        self.wsdFaxURL = wsdFaxURL
+        self.servicesFound = servicesFound
+    }
+
+    public var preferredAddress: String {
+        if let ipv4, !ipv4.isEmpty { return ipv4 }
+        return host
+    }
+
+    /// True only when we have an IPv4 address or a valid RFC-hostname (no whitespace).
+    public var hasValidNetworkAddress: Bool {
+        let addr = preferredAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !addr.isEmpty else { return false }
+        return !addr.contains(" ") && !addr.contains("\t")
+    }
+
+    private func makeURL(scheme: String, port: Int? = nil, path: String) -> URL {
+        var comps = URLComponents()
+        comps.scheme = scheme
+        comps.host = preferredAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let port { comps.port = port }
+        comps.path = path.hasPrefix("/") ? path : "/\(path)"
+        return comps.url ?? URL(string: "http://127.0.0.1")!
+    }
+
+    public func ippEndpointURL(useTLS: Bool) -> URL {
+        let scheme = useTLS ? "https" : "http"
+        let port = useTLS ? ippsPort : ippPort
+        return makeURL(scheme: scheme, port: port, path: ippResourcePath)
+    }
+
+    public func ippRequestURI(useTLS: Bool) -> String {
+        let scheme = useTLS ? "ipps" : "ipp"
+        let port = useTLS ? ippsPort : ippPort
+        let cleanPath = ippResourcePath.hasPrefix("/") ? ippResourcePath : "/\(ippResourcePath)"
+        return "\(scheme)://\(preferredAddress):\(port)\(cleanPath)"
+    }
+
+    public var effectiveWSDScanURL: URL {
+        if let wsdScanURL, let u = URL(string: wsdScanURL) { return u }
+        return makeURL(scheme: "http", port: httpPort, path: "/wsd/scanservice.cgi")
+    }
+
+    public var effectiveWSDPrintURL: URL {
+        if let wsdPrintURL, let u = URL(string: wsdPrintURL) { return u }
+        return makeURL(scheme: "http", port: httpPort, path: "/wsd/printservice.cgi")
+    }
+
+    public var effectiveWSDFaxURL: URL {
+        if let wsdFaxURL, let u = URL(string: wsdFaxURL) { return u }
+        return makeURL(scheme: "http", port: httpPort, path: "/wsd/faxservice.cgi")
+    }
+
+    public var remoteUIURL: URL {
+        makeURL(scheme: "https", path: "/rui/index.html")
+    }
+
+    public var iconLargeURL: URL {
+        makeURL(scheme: "http", port: httpPort, path: "/icon/printer_icon_large.png")
+    }
+
+    public var iconSmallURL: URL {
+        makeURL(scheme: "http", port: httpPort, path: "/icon/printer_icon.png")
+    }
+}
+
+// MARK: - Ink, Telemetry & Job Models
+
+public enum CartridgeHealth: String, Sendable, Codable {
+    case ok = "SET"
+    case low = "LOW"
+    case veryLow = "LLOW"
+    case empty = "EMPTY"
+    case missing = "NO"
+    case unknown = "UNKNOWN"
+
+    public var displayLabel: String {
+        switch self {
+        case .ok: return "OK"
+        case .low: return "Low"
+        case .veryLow: return "Very Low"
+        case .empty: return "Empty"
+        case .missing: return "Missing"
+        case .unknown: return "Unknown"
+        }
+    }
+
+    public var isAttentionNeeded: Bool {
+        switch self {
+        case .ok, .unknown: return false
+        case .low, .veryLow, .empty, .missing: return true
+        }
+    }
+}
+
+public struct InkCartridge: Identifiable, Hashable, Sendable, Codable {
+    public var id: String { slotCode }
+    public var slotCode: String          // "CL" or "BK"
+    public var name: String              // "Color" or "Black"
+    public var modelPartNumber: String?  // "CL-246" or "PG-245" (from BJNP BSCCe TNI!)
+    public var levelPercent: Int         // 0...100
+    public var lowThreshold: Int         // 15
+    public var hexColors: [String]       // ["#39D2E7", "#D945DD", "#DFD31D"] or ["#101010"]
+    public var health: CartridgeHealth
+    public var authState: String?        // "AC"
+
+    public init(
+        slotCode: String,
+        name: String,
+        modelPartNumber: String? = nil,
+        levelPercent: Int,
+        lowThreshold: Int = 15,
+        hexColors: [String],
+        health: CartridgeHealth = .unknown,
+        authState: String? = nil
+    ) {
+        self.slotCode = slotCode
+        self.name = name
+        self.modelPartNumber = modelPartNumber
+        self.levelPercent = max(0, min(100, levelPercent))
+        self.lowThreshold = lowThreshold
+        self.hexColors = hexColors
+        self.health = health
+        self.authState = authState
+    }
+
+    public var isColor: Bool {
+        slotCode.uppercased() == "CL" || name.lowercased().contains("color") || hexColors.count > 1
+    }
+
+    public var isLow: Bool {
+        levelPercent <= lowThreshold || health.isAttentionNeeded
+    }
+}
+
+public enum PrinterOperationalState: String, Sendable, Codable {
+    case idle = "Idle"
+    case processing = "Printing"
+    case stopped = "Stopped"
+    case offline = "Offline"
+    case unknown = "Unknown"
+}
+
+public struct PrintJobRecord: Identifiable, Hashable, Sendable, Codable {
+    public var id: Int
+    public var uri: String
+    public var uuid: String?
+    public var name: String
+    public var userName: String
+    public var stateCode: Int            // 3=pending, 5=processing, 7=canceled, 8=aborted, 9=completed
+    public var stateReasons: [String]
+    public var impressions: Int
+    public var impressionsCompleted: Int
+    public var colorMode: String?
+    public var quality: Int?
+    public var timeAtCreation: Int?
+    public var timeAtCompleted: Int?
+    public var printerUpTimeSnapshot: Int?
+
+    public init(
+        id: Int,
+        uri: String,
+        uuid: String? = nil,
+        name: String,
+        userName: String,
+        stateCode: Int,
+        stateReasons: [String] = [],
+        impressions: Int = 0,
+        impressionsCompleted: Int = 0,
+        colorMode: String? = nil,
+        quality: Int? = nil,
+        timeAtCreation: Int? = nil,
+        timeAtCompleted: Int? = nil,
+        printerUpTimeSnapshot: Int? = nil
+    ) {
+        self.id = id
+        self.uri = uri
+        self.uuid = uuid
+        self.name = name
+        self.userName = userName
+        self.stateCode = stateCode
+        self.stateReasons = stateReasons
+        self.impressions = impressions
+        self.impressionsCompleted = impressionsCompleted
+        self.colorMode = colorMode
+        self.quality = quality
+        self.timeAtCreation = timeAtCreation
+        self.timeAtCompleted = timeAtCompleted
+        self.printerUpTimeSnapshot = printerUpTimeSnapshot
+    }
+
+    public var stateDisplayName: String {
+        switch stateCode {
+        case 3: return "Pending"
+        case 4: return "Held"
+        case 5: return "Printing"
+        case 6: return "Paused"
+        case 7: return "Canceled"
+        case 8: return "Aborted"
+        case 9: return "Completed"
+        default: return "State \(stateCode)"
+        }
+    }
+
+    public var isActive: Bool {
+        stateCode == 3 || stateCode == 4 || stateCode == 5 || stateCode == 6
+    }
+
+    public var completedAgoSeconds: Int? {
+        guard let up = printerUpTimeSnapshot, let done = timeAtCompleted, up >= done else { return nil }
+        return up - done
+    }
+}
+
+public struct BJNPStatusSnapshot: Sendable, Codable, Hashable {
+    public var status: String
+    public var statusDetail: String
+    public var supportCode: String
+    public var rawXML: String
+    public var rawBSCCe: String
+    public var bscceFields: [String: String]
+    public var warningCode: String?      // DWS:1499
+    public var coverState: String?       // DOC:4,00,NO -> "Closed"
+    public var isCoverOpen: Bool
+    public var jobBusy: Bool             // DJS != NO || DBS != NO
+    public var inputBin: String?
+    public var cartridges: [InkCartridge]
+
+    public init(
+        status: String,
+        statusDetail: String,
+        supportCode: String,
+        rawXML: String,
+        rawBSCCe: String,
+        bscceFields: [String: String],
+        warningCode: String?,
+        coverState: String?,
+        isCoverOpen: Bool,
+        jobBusy: Bool,
+        inputBin: String?,
+        cartridges: [InkCartridge]
+    ) {
+        self.status = status
+        self.statusDetail = statusDetail
+        self.supportCode = supportCode
+        self.rawXML = rawXML
+        self.rawBSCCe = rawBSCCe
+        self.bscceFields = bscceFields
+        self.warningCode = warningCode
+        self.coverState = coverState
+        self.isCoverOpen = isCoverOpen
+        self.jobBusy = jobBusy
+        self.inputBin = inputBin
+        self.cartridges = cartridges
+    }
+}
+
+public struct ScannerCapabilities: Sendable, Codable, Hashable {
+    public var scannerName: String
+    public var state: String
+    public var stateReason: String
+    public var formatsSupported: [String]
+    public var contentTypesSupported: [String]
+    public var platenResolutions: [Int]
+    public var platenMinWidth: Int       // thousandths of inch
+    public var platenMinHeight: Int
+    public var platenMaxWidth: Int
+    public var platenMaxHeight: Int
+    public var adfSupported: Bool
+    public var adfDuplex: Bool
+    public var adfResolutions: [Int]
+    public var adfMinWidth: Int
+    public var adfMinHeight: Int
+    public var adfMaxWidth: Int
+    public var adfMaxHeight: Int
+    public var colorEntries: [String]
+    public var compressionQualityMin: Int
+    public var compressionQualityMax: Int
+
+    public static let mx490Default = ScannerCapabilities(
+        scannerName: "Canon MX490 series Scanner WS",
+        state: "Idle",
+        stateReason: "None",
+        formatsSupported: ["exif"],
+        contentTypesSupported: ["Text", "Photo"],
+        platenResolutions: [150, 300, 600],
+        platenMinWidth: 20,
+        platenMinHeight: 20,
+        platenMaxWidth: 8500,
+        platenMaxHeight: 11680,
+        adfSupported: true,
+        adfDuplex: false,
+        adfResolutions: [150, 300, 600],
+        adfMinWidth: 5800,
+        adfMinHeight: 5800,
+        adfMaxWidth: 8500,
+        adfMaxHeight: 14000,
+        colorEntries: ["RGB24"],
+        compressionQualityMin: 50,
+        compressionQualityMax: 50
+    )
+}
+
+public struct PrinterTelemetry: Sendable, Codable, Hashable {
+    public var updatedAt: Date
+    public var operationalState: PrinterOperationalState
+    public var stateReasons: [String]
+    public var isAcceptingJobs: Bool
+    public var queuedJobCount: Int
+    public var uptimeSeconds: Int
+    public var firmwareVersion: String
+    public var deviceID: String
+    public var cartridges: [InkCartridge]
+    public var activeJobs: [PrintJobRecord]
+    public var completedJobs: [PrintJobRecord]
+    public var bjnpStatus: BJNPStatusSnapshot?
+    public var scannerCapabilities: ScannerCapabilities?
+    public var wsdFaxState: String?
+    public var wsdPrintCapabilitiesXML: String?
+    public var privetInfoJSON: String?
+    public var privetCapabilitiesJSON: String?
+    public var rawIPPAttributes: [String: String]
+    public var pagesPerMinute: Int
+    public var pagesPerMinuteColor: Int
+    public var maxJPEGBytes: Int
+
+    public init(
+        updatedAt: Date = Date(),
+        operationalState: PrinterOperationalState = .unknown,
+        stateReasons: [String] = [],
+        isAcceptingJobs: Bool = true,
+        queuedJobCount: Int = 0,
+        uptimeSeconds: Int = 0,
+        firmwareVersion: String = "4.030",
+        deviceID: String = "",
+        cartridges: [InkCartridge] = [],
+        activeJobs: [PrintJobRecord] = [],
+        completedJobs: [PrintJobRecord] = [],
+        bjnpStatus: BJNPStatusSnapshot? = nil,
+        scannerCapabilities: ScannerCapabilities? = nil,
+        wsdFaxState: String? = nil,
+        wsdPrintCapabilitiesXML: String? = nil,
+        privetInfoJSON: String? = nil,
+        privetCapabilitiesJSON: String? = nil,
+        rawIPPAttributes: [String: String] = [:],
+        pagesPerMinute: Int = 6,
+        pagesPerMinuteColor: Int = 2,
+        maxJPEGBytes: Int = 12_582_912
+    ) {
+        self.updatedAt = updatedAt
+        self.operationalState = operationalState
+        self.stateReasons = stateReasons
+        self.isAcceptingJobs = isAcceptingJobs
+        self.queuedJobCount = queuedJobCount
+        self.uptimeSeconds = uptimeSeconds
+        self.firmwareVersion = firmwareVersion
+        self.deviceID = deviceID
+        self.cartridges = cartridges
+        self.activeJobs = activeJobs
+        self.completedJobs = completedJobs
+        self.bjnpStatus = bjnpStatus
+        self.scannerCapabilities = scannerCapabilities
+        self.wsdFaxState = wsdFaxState
+        self.wsdPrintCapabilitiesXML = wsdPrintCapabilitiesXML
+        self.privetInfoJSON = privetInfoJSON
+        self.privetCapabilitiesJSON = privetCapabilitiesJSON
+        self.rawIPPAttributes = rawIPPAttributes
+        self.pagesPerMinute = pagesPerMinute
+        self.pagesPerMinuteColor = pagesPerMinuteColor
+        self.maxJPEGBytes = maxJPEGBytes
+    }
+
+    public var colorCartridge: InkCartridge? {
+        cartridges.first(where: { $0.isColor })
+    }
+
+    public var blackCartridge: InkCartridge? {
+        cartridges.first(where: { !$0.isColor })
+    }
+
+    public var hasAttentionWarning: Bool {
+        cartridges.contains(where: { $0.isLow }) ||
+        stateReasons.contains(where: { $0 != "none" }) ||
+        (bjnpStatus?.isCoverOpen == true) ||
+        !(bjnpStatus?.supportCode.isEmpty ?? true)
+    }
+
+    public var formattedUptime: String {
+        guard uptimeSeconds > 0 else { return "—" }
+        let days = uptimeSeconds / 86400
+        let hours = (uptimeSeconds % 86400) / 3600
+        let mins = (uptimeSeconds % 3600) / 60
+        if days > 0 { return "\(days)d \(hours)h" }
+        if hours > 0 { return "\(hours)h \(mins)m" }
+        return "\(mins)m"
+    }
+}
+
+// MARK: - Print Settings & Media Catalog (Verified Against MX490 media-col-database + PPD)
+
+public enum MediaSizePreset: String, CaseIterable, Identifiable, Sendable, Codable {
+    case letter = "na_letter_8.5x11in"
+    case a4 = "iso_a4_210x297mm"
+    case photo4x6 = "na_index-4x6_4x6in"
+    case photo5x7 = "na_5x7_5x7in"
+    case photo8x10 = "na_govt-letter_8x10in"
+    case legal = "na_legal_8.5x14in"
+    case a5 = "iso_a5_148x210mm"
+    case jisB5 = "jis_b5_182x257mm"
+    case env10 = "na_number-10_4.125x9.5in"
+    case envDL = "iso_dl_110x220mm"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .letter: return "US Letter (8.5 × 11 in)"
+        case .a4: return "A4 (210 × 297 mm)"
+        case .photo4x6: return "4 × 6 in Photo"
+        case .photo5x7: return "5 × 7 in Photo"
+        case .photo8x10: return "8 × 10 in Photo"
+        case .legal: return "US Legal (8.5 × 14 in)"
+        case .a5: return "A5 (148 × 210 mm)"
+        case .jisB5: return "JIS B5 (182 × 257 mm)"
+        case .env10: return "Envelope #10"
+        case .envDL: return "Envelope DL"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .letter: return "Letter"
+        case .a4: return "A4"
+        case .photo4x6: return "4×6"
+        case .photo5x7: return "5×7"
+        case .photo8x10: return "8×10"
+        case .legal: return "Legal"
+        case .a5: return "A5"
+        case .jisB5: return "B5"
+        case .env10: return "Env #10"
+        case .envDL: return "Env DL"
+        }
+    }
+
+    /// Dimensions in hundredths of a millimeter (IPP standard units).
+    public var dimensionsHundredthsMM: (x: Int, y: Int) {
+        switch self {
+        case .letter: return (21590, 27940)
+        case .a4: return (21000, 29700)
+        case .photo4x6: return (10160, 15240)
+        case .photo5x7: return (12700, 17780)
+        case .photo8x10: return (20320, 25400)
+        case .legal: return (21590, 35560)
+        case .a5: return (14800, 21000)
+        case .jisB5: return (18200, 25700)
+        case .env10: return (10477, 24130)
+        case .envDL: return (11000, 22000)
+        }
+    }
+
+    /// Verified margins in hundredths of a millimeter from MX490 `media-col-database`.
+    public var standardMarginsHundredthsMM: (left: Int, right: Int, top: Int, bottom: Int) {
+        switch self {
+        case .letter, .legal: return (640, 630, 500, 500)
+        case .env10, .envDL: return (560, 560, 800, 2900)
+        default: return (340, 340, 500, 500)
+        }
+    }
+
+    public var supportsBorderless: Bool {
+        switch self {
+        case .letter, .a4, .photo4x6, .photo5x7, .photo8x10: return true
+        case .legal, .a5, .jisB5, .env10, .envDL: return false
+        }
+    }
+
+    /// Exact pixel dimensions at 600 DPI (matches Apple CUPS `cgpdftoraster` / `rastertourf`).
+    public var pixelSize600DPI: (width: Int, height: Int) {
+        let d = dimensionsHundredthsMM
+        let w = Int((Double(d.x) / 2540.0 * 600.0).rounded())
+        let h = Int((Double(d.y) / 2540.0 * 600.0).rounded())
+        return (w, h)
+    }
+
+    /// Page size in PostScript points (72 pt/in).
+    public var sizeInPoints: CGSize {
+        let d = dimensionsHundredthsMM
+        return CGSize(
+            width: Double(d.x) / 2540.0 * 72.0,
+            height: Double(d.y) / 2540.0 * 72.0
+        )
+    }
+}
+
+public enum PrintMediaType: String, CaseIterable, Identifiable, Sendable, Codable {
+    case auto = "any"
+    case plain = "stationery"
+    case photographic = "photographic"
+    case envelope = "envelope"
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .auto: return "Auto / Plain"
+        case .plain: return "Plain Paper"
+        case .photographic: return "Photo Paper"
+        case .envelope: return "Envelope"
+        }
+    }
+}
+
+public enum PrintColorMode: String, CaseIterable, Identifiable, Sendable, Codable {
+    case color = "color"
+    case monochrome = "monochrome"
+    case auto = "auto"
+    case autoMonochrome = "auto-monochrome"
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .color: return "Color"
+        case .monochrome: return "Black & White"
+        case .auto: return "Auto"
+        case .autoMonochrome: return "Auto B&W"
+        }
+    }
+
+    public var rendersGrayscale: Bool {
+        self == .monochrome || self == .autoMonochrome
+    }
+}
+
+public enum PrintQuality: Int, CaseIterable, Identifiable, Sendable, Codable {
+    case normal = 4
+    case high = 5
+
+    public var id: Int { rawValue }
+    public var displayName: String {
+        switch self {
+        case .normal: return "Normal"
+        case .high: return "High"
+        }
+    }
+}
+
+public enum PrintScalingMode: String, CaseIterable, Identifiable, Sendable, Codable {
+    case fit = "fit"
+    case fill = "fill"
+    case auto = "auto"
+    case none = "none"
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .fit: return "Fit to Page"
+        case .fill: return "Fill Page"
+        case .auto: return "Auto"
+        case .none: return "Original Size (100%)"
+        }
+    }
+}
+
+public enum RasterTransportFormat: String, CaseIterable, Identifiable, Sendable, Codable {
+    case auto = "auto"
+    case appleRasterURF = "image/urf"
+    case directJPEG = "image/jpeg"
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .auto: return "Auto (URF / JPEG)"
+        case .appleRasterURF: return "Apple Raster (UNIRAST)"
+        case .directJPEG: return "Direct JPEG"
+        }
+    }
+}
+
+public struct PrintJobSettings: Sendable, Codable, Hashable {
+    public var mediaSize: MediaSizePreset = .letter
+    public var borderless: Bool = false
+    public var mediaType: PrintMediaType = .auto
+    public var colorMode: PrintColorMode = .color
+    public var quality: PrintQuality = .normal
+    public var copies: Int = 1                    // Strictly clamped 1...99 (firmware hangs at >=100!)
+    public var scaling: PrintScalingMode = .fit
+    public var reversePageOrder: Bool = true      // Matches MX490 Face-Up DefaultOutputOrder: Reverse
+    public var useIPPS: Bool = false              // Default plaintext :631; :443 also verified live
+    public var rasterFormat: RasterTransportFormat = .auto
+    public var pageRangeStart: Int? = nil         // 1-based inclusive
+    public var pageRangeEnd: Int? = nil
+
+    public init() {}
+
+    public var clampedCopies: Int {
+        max(1, min(99, copies))
+    }
+
+    public var effectiveBorderless: Bool {
+        borderless && mediaSize.supportsBorderless
+    }
+}
+
+public struct PrintPreflightResult: Sendable, Hashable {
+    public var formatUsed: String
+    public var pageCount: Int
+    public var pixelWidth: Int
+    public var pixelHeight: Int
+    public var payloadBytes: Int
+    public var ippValidationStatus: UInt16
+    public var ippValidationMessage: String
+    public var warnings: [String]
+
+    public init(
+        formatUsed: String,
+        pageCount: Int,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        payloadBytes: Int,
+        ippValidationStatus: UInt16,
+        ippValidationMessage: String,
+        warnings: [String]
+    ) {
+        self.formatUsed = formatUsed
+        self.pageCount = pageCount
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.payloadBytes = payloadBytes
+        self.ippValidationStatus = ippValidationStatus
+        self.ippValidationMessage = ippValidationMessage
+        self.warnings = warnings
+    }
+}
+
+// MARK: - Scan Settings & Results (WSD Scan Verified Limits)
+
+public enum ScanInputSource: String, CaseIterable, Identifiable, Sendable, Codable {
+    case platen = "Platen"
+    case adf = "ADF"
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .platen: return "Flatbed (Platen)"
+        case .adf: return "Document Feeder (ADF)"
+        }
+    }
+}
+
+public enum ScanResolutionDPI: Int, CaseIterable, Identifiable, Sendable, Codable {
+    case dpi150 = 150
+    case dpi300 = 300
+    case dpi600 = 600
+
+    public var id: Int { rawValue }
+    public var displayName: String {
+        switch self {
+        case .dpi150: return "150 DPI (Fast)"
+        case .dpi300: return "300 DPI (Standard)"
+        case .dpi600: return "600 DPI (Archival)"
+        }
+    }
+}
+
+public enum ScanContentType: String, CaseIterable, Identifiable, Sendable, Codable {
+    case text = "Text"
+    case photo = "Photo"
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .text: return "Document / Text"
+        case .photo: return "Photo"
+        }
+    }
+}
+
+public enum ScanPostColorMode: String, CaseIterable, Identifiable, Sendable, Codable {
+    case color = "Color"
+    case grayscale = "Grayscale"
+    case documentBW = "Document B&W"
+
+    public var id: String { rawValue }
+}
+
+public enum ScanRegionPreset: String, CaseIterable, Identifiable, Sendable, Codable {
+    case fullPlaten = "Full Platen (8.5 × 11.68\")"
+    case letter = "US Letter (8.5 × 11\")"
+    case a4 = "A4 (8.27 × 11.68\")"
+    case legal = "US Legal (8.5 × 14\" ADF)"
+    case photo4x6 = "4 × 6 in Photo"
+    case photo5x7 = "5 × 7 in Photo"
+    case custom = "Custom Region"
+
+    public var id: String { rawValue }
+
+    /// Region in thousandths of an inch (WSD standard unit).
+    public var rectThousandthsInch: (x: Int, y: Int, w: Int, h: Int) {
+        switch self {
+        case .fullPlaten: return (0, 0, 8500, 11680)
+        case .letter: return (0, 0, 8500, 11000)
+        case .a4: return (0, 0, 8268, 11680)
+        case .legal: return (0, 0, 8500, 14000)
+        case .photo4x6: return (0, 0, 4000, 6000)
+        case .photo5x7: return (0, 0, 5000, 7000)
+        case .custom: return (0, 0, 8500, 11000)
+        }
+    }
+}
+
+public struct ScanJobSettings: Sendable, Codable, Hashable {
+    public var source: ScanInputSource = .platen
+    public var dpi: ScanResolutionDPI = .dpi300
+    public var contentType: ScanContentType = .text
+    public var postColorMode: ScanPostColorMode = .color
+    public var regionPreset: ScanRegionPreset = .letter
+    public var xOffsetThousandths: Int = 0
+    public var yOffsetThousandths: Int = 0
+    public var widthThousandths: Int = 8500
+    public var heightThousandths: Int = 11000
+    public var scanAllADFPages: Bool = true
+
+    public init() {}
+
+    /// Strictly clamps coordinates against live MX490 hardware bounds (firmware silently clamps otherwise).
+    public func clampedRegion(using caps: ScannerCapabilities = .mx490Default) -> (x: Int, y: Int, w: Int, h: Int) {
+        let raw = regionPreset == .custom
+            ? (xOffsetThousandths, yOffsetThousandths, widthThousandths, heightThousandths)
+            : regionPreset.rectThousandthsInch
+        let minW = source == .adf ? caps.adfMinWidth : caps.platenMinWidth
+        let minH = source == .adf ? caps.adfMinHeight : caps.platenMinHeight
+        let maxW = source == .adf ? caps.adfMaxWidth : caps.platenMaxWidth
+        let maxH = source == .adf ? caps.adfMaxHeight : caps.platenMaxHeight
+
+        let x = max(0, min(raw.0, maxW - minW))
+        let y = max(0, min(raw.1, maxH - minH))
+        let w = max(minW, min(raw.2, maxW - x))
+        let h = max(minH, min(raw.3, maxH - y))
+        return (x, y, w, h)
+    }
+
+    public var estimatedPixels: (width: Int, height: Int) {
+        let r = clampedRegion()
+        return (
+            Int((Double(r.w) / 1000.0 * Double(dpi.rawValue)).rounded()),
+            Int((Double(r.h) / 1000.0 * Double(dpi.rawValue)).rounded())
+        )
+    }
+}
+
+public struct ScannedPage: Identifiable, Sendable, Hashable {
+    public let id: UUID
+    public var pageNumber: Int
+    public var rawJPEGData: Data
+    public var dpi: Int
+    public var rotationDegrees: Int      // 0, 90, 180, 270
+    public var postColorMode: ScanPostColorMode
+    public var brightness: Double        // -0.5 ... 0.5
+    public var contrast: Double          // 0.5 ... 2.0
+    public var acquiredAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        pageNumber: Int,
+        rawJPEGData: Data,
+        dpi: Int,
+        rotationDegrees: Int = 0,
+        postColorMode: ScanPostColorMode = .color,
+        brightness: Double = 0.0,
+        contrast: Double = 1.0,
+        acquiredAt: Date = Date()
+    ) {
+        self.id = id
+        self.pageNumber = pageNumber
+        self.rawJPEGData = rawJPEGData
+        self.dpi = dpi
+        self.rotationDegrees = rotationDegrees
+        self.postColorMode = postColorMode
+        self.brightness = brightness
+        self.contrast = contrast
+        self.acquiredAt = acquiredAt
+    }
+}

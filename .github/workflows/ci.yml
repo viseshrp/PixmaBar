@@ -1,0 +1,72 @@
+name: CI (macOS)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-macos:
+    name: Test, Build & Verify (macOS)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show macOS & Swift toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          swift --version
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: spm-macos15-${{ runner.arch }}-${{ hashFiles('Package.swift') }}
+          restore-keys: |
+            spm-macos15-${{ runner.arch }}-
+
+      - name: Run Swift Testing suite (offline)
+        run: swift test --parallel
+
+      - name: Build & package Release PixmaBar.app + pixmabar CLI
+        env:
+          PIXMABAR_VERSION: "0.0.0-ci"
+          PIXMABAR_BUILD: "${{ github.run_number }}"
+          PIXMABAR_CONFIG: "release"
+          PIXMABAR_SIGNING: "adhoc"
+        run: |
+          chmod +x Scripts/package_app.sh
+          ./Scripts/package_app.sh
+
+      - name: Smoke-test CLI and bundle verification
+        run: |
+          codesign --verify --deep --strict dist/PixmaBar.app
+          codesign --verify --strict dist/pixmabar
+          plutil -lint dist/PixmaBar.app/Contents/Info.plist
+          otool -L dist/PixmaBar.app/Contents/MacOS/PixmaBar | grep "AppKit.framework"
+          ./dist/pixmabar --help
+
+      - name: Archive CI build for download
+        run: |
+          mkdir -p dist/ci
+          ditto -c -k --sequesterRsrc --keepParent dist/PixmaBar.app dist/ci/PixmaBar-ci-macOS.zip
+          cp dist/pixmabar dist/ci/pixmabar
+
+      - name: Upload macOS CI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PixmaBar-macOS-CI-${{ github.sha }}
+          path: dist/ci/
+          retention-days: 7

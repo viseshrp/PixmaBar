@@ -1,0 +1,1685 @@
+import Foundation
+import SwiftUI
+import AppKit
+import PixmaCore
+
+public enum StudioTab: String, CaseIterable, Identifiable {
+    case overview = "Overview"
+    case print = "Print"
+    case scan = "Scan"
+    case maintenance = "Maintenance"
+    case advanced = "Inspector"
+
+    public var id: String { rawValue }
+    public var iconName: String {
+        switch self {
+        case .overview: return "printer.filled.and.paper"
+        case .print: return "doc.text.image"
+        case .scan: return "scanner"
+        case .maintenance: return "wrench.adjustable.fill"
+        case .advanced: return "waveform.path.ecg.rectangle"
+        }
+    }
+}
+
+public enum MenuBarDisplayStyle: String, CaseIterable, Identifiable {
+    case barsOnly = "Bars Only"
+    case barsAndPercent = "Bars + Black %"
+    case iconOnly = "Icon Only"
+
+    public var id: String { rawValue }
+}
+
+public enum DiagnosticSeverity: Int, Comparable, Sendable {
+    case ok = 0
+    case info = 1
+    case warning = 2
+    case critical = 3
+
+    public static func < (lhs: DiagnosticSeverity, rhs: DiagnosticSeverity) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+public enum MaintenanceSectionAnchor: String, Sendable {
+    case wifi
+    case quietPower
+    case maintenanceActions
+    case customSettings
+    case airPrint
+    case dnsProxy
+    case security
+    case firmwareCloud
+
+    public var requiresAdvanced: Bool {
+        switch self {
+        case .wifi, .quietPower, .maintenanceActions, .customSettings: return false
+        case .airPrint, .dnsProxy, .security, .firmwareCloud: return true
+        }
+    }
+}
+
+public enum DiagnosticAction: Sendable {
+    case openPrintMonochrome
+    case toggleBlackAndWhiteOnlyMode
+    case openMaintenance(MaintenanceSectionAnchor)
+    case openScan
+    case openInspectorTraffic
+    case openLocalNetworkSettings
+    case checkFirmwareAndClearNotice
+    case recoverError
+    case rescanNetwork
+    case cancelActiveJob(Int)
+}
+
+public struct PrinterDiagnostic: Identifiable, Sendable {
+    public let id: String
+    public let severity: DiagnosticSeverity
+    public let iconName: String
+    public let title: String
+    public let code: String?
+    public let explanation: String
+    public let primaryActionTitle: String?
+    public let primaryAction: DiagnosticAction?
+    public let secondaryActionTitle: String?
+    public let secondaryAction: DiagnosticAction?
+
+    public init(
+        id: String,
+        severity: DiagnosticSeverity,
+        iconName: String,
+        title: String,
+        code: String? = nil,
+        explanation: String,
+        primaryActionTitle: String? = nil,
+        primaryAction: DiagnosticAction? = nil,
+        secondaryActionTitle: String? = nil,
+        secondaryAction: DiagnosticAction? = nil
+    ) {
+        self.id = id
+        self.severity = severity
+        self.iconName = iconName
+        self.title = title
+        self.code = code
+        self.explanation = explanation
+        self.primaryActionTitle = primaryActionTitle
+        self.primaryAction = primaryAction
+        self.secondaryActionTitle = secondaryActionTitle
+        self.secondaryAction = secondaryAction
+    }
+}
+
+@MainActor
+@Observable
+public final class PrinterStore {
+    // MARK: - Discovery & Selection
+    public var discoveredPrinters: [DiscoveredPrinter] = []
+    public var selectedPrinter: DiscoveredPrinter?
+    public var manualHostInput: String {
+        didSet { UserDefaults.standard.set(manualHostInput, forKey: "pixmabar.manualHost") }
+    }
+
+    // MARK: - Live Telemetry & Hardware Push Streaming
+    public var telemetry: PrinterTelemetry = PrinterTelemetry()
+    public var printerIconImage: NSImage?
+    public var isRefreshing: Bool = false
+    public var lastErrorMessage: String?
+    public var localNetworkBlocked: Bool = false
+    public var isPushSubscribed: Bool = false
+    public var pushEventCount: Int = 0
+    public var lastPushEvent: WSDPushEvent?
+    public var recentPushEvents: [WSDPushEvent] = []
+    public var lastLivePulseAt: Date?
+    public var cupsQueueInfo: CUPSQueueInfo?
+    public var protocolLogs: [ProtocolLogEntry] = []
+
+    // MARK: - App Preferences & Advanced Mode Toggle (Hidden by Default!)
+    public var showAdvancedFeatures: Bool {
+        didSet {
+            UserDefaults.standard.set(showAdvancedFeatures, forKey: "pixmabar.showAdvanced")
+            if !showAdvancedFeatures && selectedTab == .advanced {
+                selectedTab = .overview
+            }
+        }
+    }
+    public var pollingIntervalSeconds: Int {
+        didSet {
+            UserDefaults.standard.set(pollingIntervalSeconds, forKey: "pixmabar.pollingInterval")
+            restartPollingTimer()
+        }
+    }
+    public var menuBarStyle: MenuBarDisplayStyle {
+        didSet {
+            UserDefaults.standard.set(menuBarStyle.rawValue, forKey: "pixmabar.menuBarStyle")
+            onMenuBarNeedsRedraw?()
+        }
+    }
+    /// Locks printing in PixmaBar + macOS CUPS (`⌘P`) to PG-245 Black-only monochrome,
+    /// prevents Photo Paper / Borderless triggers, and suppresses empty CL-246 Color warnings.
+    public var blackAndWhiteOnlyMode: Bool {
+        didSet {
+            UserDefaults.standard.set(blackAndWhiteOnlyMode, forKey: "pixmabar.bwOnlyMode")
+            applyBlackAndWhiteConstraints()
+            syncCUPSColorMode(monochrome: blackAndWhiteOnlyMode)
+            onMenuBarNeedsRedraw?()
+        }
+    }
+    public var cupsMonochromeSynced: Bool = false
+    public var cupsColorSyncNote: String?
+
+    // MARK: - Navigation & Deep-Link Highlighting
+    public var selectedTab: StudioTab = .overview {
+        didSet {
+            if selectedTab == .maintenance {
+                Task { await self.refreshLiveMaintenancePulse(fullIfMissing: true) }
+            }
+        }
+    }
+    public var highlightedMaintenanceSection: MaintenanceSectionAnchor?
+    private var highlightClearTask: Task<Void, Never>?
+
+    // MARK: - Print Studio State
+    public var printSource: PrintDocumentSource?
+    public var printSettings: PrintJobSettings = PrintJobSettings()
+    public var printPreviewPageIndex: Int = 0
+    public var printTotalPages: Int = 0
+    public var printPreviewImage: NSImage?
+    public var isRenderingPreview: Bool = false
+    public var isPreflightingPrint: Bool = false
+    public var preflightResult: PrintPreflightResult?
+    public var showPrintConfirmSheet: Bool = false
+    public var isSubmittingPrint: Bool = false
+    public var printStatusBanner: String?
+    public var lastSubmittedJobID: Int?
+
+    // MARK: - Scan Studio State
+    public var scanSettings: ScanJobSettings = ScanJobSettings()
+    public var scannedPages: [ScannedPage] = []
+    public var selectedScannedPageID: UUID?
+    public var isScanning: Bool = false
+    public var activeScanJobID: Int?
+    public var scanProgressMessage: String?
+    public var scanValidationResult: WSDScanTicketValidation?
+
+    // MARK: - Remote UI (Admin & Maintenance) State
+    public var ruiSnapshot: RUISnapshot?
+    public var ruiAuthenticated: Bool = true
+    public var ruiNeedsCustomPassword: Bool = false
+    public var ruiAuthError: String?
+    public var isLoadingRUI: Bool = false
+    public var isSavingRUI: Bool = false
+    public var ruiStatusBanner: String?
+    public var pendingMaintenanceAction: RUIMaintenanceAction?
+    public var activeMaintenanceAction: RUIMaintenanceAction?
+    private var ruiPassword: String = "canon"
+
+    // MARK: - Callbacks
+    public var onMenuBarNeedsRedraw: (() -> Void)?
+    public var onOpenStudioWindow: ((StudioTab?) -> Void)?
+    public var onOpenSettingsWindow: (() -> Void)?
+
+    // MARK: - Private Services
+    private let discovery = BonjourDiscovery()
+    private let ipp = IPPClient()
+    private let bjnp = BJNPClient()
+    private let wsd = WSDClient()
+    private let wsdEvents = WSDEventSubscriber()
+    private let privet = PrivetClient()
+    private let rui = RemoteUIClient()
+    private var pollTask: Task<Void, Never>?
+    private var fastPulseTask: Task<Void, Never>?
+    private var maintenanceLiveTask: Task<Void, Never>?
+    private var maintenancePollTask: Task<Void, Never>?
+    private var pushDebounceTask: Task<Void, Never>?
+    private var subscribedPrinterKey: String?
+    private var isStartingPush: Bool = false
+    private var logSubscriptionID: UUID?
+    private var hasFetchedIconForHost: String?
+
+    public init() {
+        self.showAdvancedFeatures = UserDefaults.standard.bool(forKey: "pixmabar.showAdvanced")
+        let savedInterval = UserDefaults.standard.integer(forKey: "pixmabar.pollingInterval")
+        self.pollingIntervalSeconds = savedInterval == 0 ? 10 : savedInterval
+        self.manualHostInput = UserDefaults.standard.string(forKey: "pixmabar.manualHost") ?? ""
+        let styleRaw = UserDefaults.standard.string(forKey: "pixmabar.menuBarStyle") ?? MenuBarDisplayStyle.barsOnly.rawValue
+        self.menuBarStyle = MenuBarDisplayStyle(rawValue: styleRaw) ?? .barsOnly
+        self.blackAndWhiteOnlyMode = UserDefaults.standard.bool(forKey: "pixmabar.bwOnlyMode")
+
+        applyBlackAndWhiteConstraints()
+        startLogSubscription()
+        restartPollingTimer()
+        startFastLiveHeartbeat()
+        refreshCUPSColorState(applyIfBWOnly: blackAndWhiteOnlyMode)
+    }
+
+    /// Ensures Print Studio settings respect Black & White Only constraints (no color, no photo paper, no borderless).
+    public func applyBlackAndWhiteConstraints() {
+        guard blackAndWhiteOnlyMode else { return }
+        if printSettings.colorMode != .monochrome {
+            printSettings.colorMode = .monochrome
+        }
+        if printSettings.borderless {
+            printSettings.borderless = false
+        }
+        if printSettings.mediaType == .photographic {
+            printSettings.mediaType = .plain
+        }
+        updatePrintPreview()
+    }
+
+    /// Print settings strictly sanitized by `blackAndWhiteOnlyMode` before rasterization or IPP submission.
+    public var effectivePrintSettings: PrintJobSettings {
+        var s = printSettings
+        if blackAndWhiteOnlyMode {
+            s.colorMode = .monochrome
+            s.borderless = false
+            if s.mediaType == .photographic {
+                s.mediaType = .plain
+            }
+        }
+        return s
+    }
+
+    public func syncCUPSColorMode(monochrome: Bool) {
+        Task.detached(priority: .utility) {
+            let queue = CUPSBridge.inspectCanonQueue()
+            let qName = queue?.queueName ?? "Canon_MX490_series"
+            let res = CUPSBridge.setDefaultColorMode(queueName: qName, monochrome: monochrome)
+            let isMono = CUPSBridge.isDefaultMonochrome(queueName: qName)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let queue { self.cupsQueueInfo = queue }
+                self.cupsMonochromeSynced = isMono
+                self.cupsColorSyncNote = res.message
+            }
+        }
+    }
+
+    private func refreshCUPSColorState(applyIfBWOnly: Bool) {
+        Task.detached(priority: .utility) {
+            let queue = CUPSBridge.inspectCanonQueue()
+            let qName = queue?.queueName ?? "Canon_MX490_series"
+            var isMono = CUPSBridge.isDefaultMonochrome(queueName: qName)
+            var note: String?
+            if applyIfBWOnly && !isMono && queue != nil {
+                let res = CUPSBridge.setDefaultColorMode(queueName: qName, monochrome: true)
+                isMono = CUPSBridge.isDefaultMonochrome(queueName: qName)
+                note = res.message
+            }
+            let finalMono = isMono
+            let finalNote = note
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let queue { self.cupsQueueInfo = queue }
+                self.cupsMonochromeSynced = finalMono
+                if let finalNote { self.cupsColorSyncNote = finalNote }
+            }
+        }
+    }
+
+    /// True when the printer needs real attention — suppresses color-only ink warnings when `blackAndWhiteOnlyMode` is active
+    /// while still alerting immediately for Black ink low, cover open, paper jam, paper empty, or stopped errors.
+    public var hasEffectiveAttentionWarning: Bool {
+        guard telemetry.operationalState != .offline else { return false }
+        if !blackAndWhiteOnlyMode {
+            return telemetry.hasAttentionWarning
+        }
+        if telemetry.operationalState == .stopped { return true }
+        if telemetry.bjnpStatus?.isCoverOpen == true { return true }
+        if let bk = telemetry.blackCartridge, bk.isLow { return true }
+        let reasonsLower = telemetry.stateReasons.map { $0.lowercased() }
+        if reasonsLower.contains(where: { r in
+            r != "none"
+                && !r.contains("marker-supply-low")
+                && !r.contains("marker-supply-empty")
+                && (r.contains("warning") || r.contains("error") || r.contains("jam") || r.contains("cover") || r.contains("media-empty") || r.contains("media-needed"))
+        }) {
+            return true
+        }
+        if let dws = telemetry.bjnpStatus?.warningCode?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !dws.isEmpty, dws != "1499", dws != "1600", dws != "1688" {
+            return true
+        }
+        return false
+    }
+
+    private func startLogSubscription() {
+        Task {
+            let id = await ProtocolLogStore.shared.subscribe { [weak self] entries in
+                Task { @MainActor in
+                    self?.protocolLogs = entries
+                }
+            }
+            self.logSubscriptionID = id
+        }
+    }
+
+    public func openLocalNetworkPrivacySettings() {
+        // macOS Sequoia/Tahoe modern Privacy & Security extension URL
+        if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_LocalNetwork") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func saveLastKnownPrinter(_ printer: DiscoveredPrinter) {
+        if let data = try? JSONEncoder().encode(printer) {
+            UserDefaults.standard.set(data, forKey: "pixmabar.lastPrinter")
+        }
+    }
+
+    private func loadLastKnownPrinter() -> DiscoveredPrinter? {
+        guard let data = UserDefaults.standard.data(forKey: "pixmabar.lastPrinter"),
+              let p = try? JSONDecoder().decode(DiscoveredPrinter.self, from: data),
+              p.hasValidNetworkAddress else {
+            return nil
+        }
+        return p
+    }
+
+    public func startDiscovery() {
+        discovery.start(
+            onPolicyDenied: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.localNetworkBlocked = true
+                    self.lastErrorMessage = "macOS Local Network permission is disabled for PixmaBar. Enable PixmaBar in System Settings → Privacy & Security → Local Network."
+                }
+            },
+            onChange: { [weak self] printers in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.localNetworkBlocked = false
+                    self.discoveredPrinters = printers
+                    if self.selectedPrinter == nil, let first = printers.first {
+                        self.selectedPrinter = first
+                        self.saveLastKnownPrinter(first)
+                        Task { await self.refreshAll(includeExtended: true) }
+                    } else if let current = self.selectedPrinter,
+                              let updated = printers.first(where: { $0.id == current.id || $0.name == current.name || ($0.ipv4 != nil && $0.ipv4 == current.ipv4) }) {
+                        let gainedNewIP = (current.ipv4 == nil && updated.ipv4 != nil)
+                        var merged = updated
+                        merged.wsdMetadataURL = updated.wsdMetadataURL ?? current.wsdMetadataURL
+                        merged.wsdPrintURL = updated.wsdPrintURL ?? current.wsdPrintURL
+                        merged.wsdScanURL = updated.wsdScanURL ?? current.wsdScanURL
+                        merged.wsdFaxURL = updated.wsdFaxURL ?? current.wsdFaxURL
+                        self.selectedPrinter = merged
+                        self.saveLastKnownPrinter(merged)
+                        if gainedNewIP || self.telemetry.operationalState == .offline || self.telemetry.operationalState == .unknown {
+                            Task { await self.refreshAll(includeExtended: true) }
+                        }
+                    }
+                }
+            }
+        )
+
+        // Seed immediately from manual host override, persisted last printer, or ARP Canon OUI fallback
+        if !manualHostInput.trimmingCharacters(in: .whitespaces).isEmpty {
+            connectManualHost(manualHostInput)
+        } else if let saved = loadLastKnownPrinter() {
+            selectedPrinter = saved
+            Task { await refreshAll(includeExtended: true) }
+        } else {
+            Task {
+                // Give Bonjour 1.2s first; if Mesh Wi-Fi drops mDNS, discover via local ARP Canon OUI + CUPS!
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard self.selectedPrinter == nil else { return }
+                let fallback = await Task.detached { BonjourDiscovery.discoverFromARPAndCUPS() }.value
+                if let first = fallback.first {
+                    if self.discoveredPrinters.isEmpty {
+                        self.discoveredPrinters = fallback
+                    }
+                    self.selectedPrinter = first
+                    await self.refreshAll(includeExtended: true)
+                }
+            }
+        }
+    }
+
+    public func rescanNetwork() async {
+        lastErrorMessage = nil
+        localNetworkBlocked = false
+        let found = await BonjourDiscovery.discoverOnce(timeoutSeconds: 2.5)
+        if !found.isEmpty {
+            discoveredPrinters = found
+            if selectedPrinter == nil || telemetry.operationalState == .offline {
+                selectedPrinter = found.first
+            }
+        }
+        await refreshAll(includeExtended: true)
+    }
+
+    public func connectManualHost(_ rawHost: String) {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty else { return }
+        manualHostInput = host
+        localNetworkBlocked = false
+        let manual = DiscoveredPrinter(
+            name: "Canon MX490 (\(host))",
+            model: "Canon MX490 series",
+            host: host,
+            ipv4: host,
+            isManualEntry: true
+        )
+        selectedPrinter = manual
+        saveLastKnownPrinter(manual)
+        Task { await refreshAll(includeExtended: true) }
+    }
+
+    public func restartPollingTimer() {
+        pollTask?.cancel()
+        guard pollingIntervalSeconds > 0 else { return }
+        let interval = UInt64(pollingIntervalSeconds) * 1_000_000_000
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: interval)
+                guard !Task.isCancelled else { break }
+                await self?.refreshAll(includeExtended: false)
+            }
+        }
+    }
+
+    /// Layer 2: Ultra-fast ~77ms stateless UDP BJNP heartbeat (every 2.5s) + live Maintenance tab pulse (every 6s).
+    /// Keeps ink, cover, warning codes, operational state, menu bar icon, and Maintenance status live in real time.
+    private func startFastLiveHeartbeat() {
+        fastPulseTask?.cancel()
+        fastPulseTask = Task { [weak self] in
+            var tick = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard !Task.isCancelled, let self else { break }
+                guard let printer = self.selectedPrinter,
+                      printer.hasValidNetworkAddress,
+                      !self.localNetworkBlocked,
+                      !self.isScanning,
+                      !self.isSubmittingPrint else { continue }
+
+                tick += 1
+                if let snap = try? await self.bjnp.getStatus(host: printer.preferredAddress, port: UInt16(printer.bjnpPrintPort)) {
+                    let prev = self.telemetry.bjnpStatus
+                    let stateChanged = prev == nil
+                        || prev?.status != snap.status
+                        || prev?.statusDetail != snap.statusDetail
+                        || prev?.warningCode != snap.warningCode
+                        || prev?.coverState != snap.coverState
+                        || prev?.cartridges.map(\.levelPercent) != snap.cartridges.map(\.levelPercent)
+
+                    var updatedTel = self.telemetry
+                    updatedTel.bjnpStatus = snap
+                    updatedTel.updatedAt = Date()
+                    if !snap.cartridges.isEmpty {
+                        var enriched: [InkCartridge] = []
+                        for bCart in snap.cartridges {
+                            var c = bCart
+                            if let match = updatedTel.cartridges.first(where: { $0.slotCode == bCart.slotCode }) {
+                                c.hexColors = match.hexColors
+                                c.lowThreshold = match.lowThreshold
+                            }
+                            enriched.append(c)
+                        }
+                        updatedTel.cartridges = enriched
+                    }
+                    let lowerSt = snap.status.lowercased()
+                    if lowerSt == "idle" {
+                        updatedTel.operationalState = .idle
+                    } else if lowerSt.contains("print") || lowerSt.contains("busy") || lowerSt == "notready" {
+                        updatedTel.operationalState = .processing
+                    }
+                    self.telemetry = updatedTel
+                    self.lastLivePulseAt = Date()
+                    self.onMenuBarNeedsRedraw?()
+
+                    if stateChanged {
+                        await self.refreshAll(includeExtended: false)
+                    }
+                }
+
+                // While viewing Maintenance tab, pulse prninfo_data + LAN Wi-Fi stats every ~7.5s
+                if self.selectedTab == .maintenance && (tick % 3 == 0) && !self.isSavingRUI && !self.isLoadingRUI {
+                    await self.refreshLiveMaintenancePulse(fullIfMissing: false)
+                }
+            }
+        }
+    }
+
+    /// Layer 1: True hardware HTTP Push via Canon MX490 WS-Eventing (`DeliveryModes/Push`).
+    private func ensurePushSubscribed(for printer: DiscoveredPrinter) {
+        let key = printer.preferredAddress
+        guard !isStartingPush else { return }
+        guard subscribedPrinterKey != key || !isPushSubscribed else { return }
+        subscribedPrinterKey = key
+        isStartingPush = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isStartingPush = false }
+            await self.wsdEvents.start(
+                printer: printer,
+                onSubscriptionStateChanged: { [weak self] active in
+                    Task { @MainActor [weak self] in
+                        self?.isPushSubscribed = active
+                    }
+                },
+                onEvent: { [weak self] event in
+                    Task { @MainActor [weak self] in
+                        self?.handleIncomingPushEvent(event)
+                    }
+                }
+            )
+        }
+    }
+
+    private func handleIncomingPushEvent(_ event: WSDPushEvent) {
+        pushEventCount += 1
+        lastPushEvent = event
+        lastLivePulseAt = event.receivedAt
+        recentPushEvents.insert(event, at: 0)
+        if recentPushEvents.count > 50 {
+            recentPushEvents.removeLast(recentPushEvents.count - 50)
+        }
+
+        // Apply immediate optimistic state update from push payload
+        if let st = event.state?.lowercased() {
+            if event.source == "Print" {
+                var t = telemetry
+                if st == "idle" { t.operationalState = .idle }
+                else if st == "processing" { t.operationalState = .processing }
+                else if st == "stopped" { t.operationalState = .stopped }
+                t.updatedAt = event.receivedAt
+                telemetry = t
+                onMenuBarNeedsRedraw?()
+            } else if event.source == "Scan", var sc = telemetry.scannerCapabilities {
+                sc.state = event.state ?? sc.state
+                telemetry.scannerCapabilities = sc
+            }
+        }
+
+        // Debounce rapid burst of hardware events (250ms), then sync IPP + RUI status immediately!
+        pushDebounceTask?.cancel()
+        pushDebounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshAll(includeExtended: false)
+        }
+    }
+
+    public func stopLiveStreams() {
+        pollTask?.cancel()
+        fastPulseTask?.cancel()
+        maintenanceLiveTask?.cancel()
+        pushDebounceTask?.cancel()
+        let sub = wsdEvents
+        Task.detached {
+            await sub.stop()
+        }
+    }
+
+    // MARK: - Full Non-Destructive Telemetry Refresh
+
+    public func refreshAll(includeExtended: Bool = false) async {
+        guard var printer = selectedPrinter, printer.hasValidNetworkAddress else {
+            // Fallback discovery check (Bonjour + ARP Canon OUI)
+            let found = await BonjourDiscovery.discoverOnce(timeoutSeconds: 2.0)
+            if let first = found.first {
+                discoveredPrinters = found
+                selectedPrinter = first
+                await refreshAll(includeExtended: true)
+            }
+            return
+        }
+
+        isRefreshing = true
+        lastErrorMessage = nil
+        defer {
+            isRefreshing = false
+            onMenuBarNeedsRedraw?()
+        }
+
+        // Resolve WSD endpoints once if missing
+        if printer.wsdScanURL == nil {
+            if let resolved = try? await wsd.probeAndResolveEndpoints(host: printer.preferredAddress) {
+                printer.wsdMetadataURL = resolved.metadataURL
+                printer.wsdPrintURL = resolved.printServiceURL
+                printer.wsdScanURL = resolved.scanServiceURL
+                printer.wsdFaxURL = resolved.faxServiceURL
+                selectedPrinter = printer
+            }
+        }
+
+        // Capture real IPP error (to detect macOS Local Network Privacy denial!) alongside parallel probes
+        var ippError: Error?
+        let ippResp: IPPResponse?
+        do {
+            ippResp = try await ipp.getPrinterAttributes(printer: printer, useTLS: printSettings.useIPPS)
+        } catch {
+            ippError = error
+            ippResp = nil
+        }
+
+        async let activeJobsTask = try? ipp.getJobs(printer: printer, whichJobs: "not-completed", useTLS: printSettings.useIPPS)
+        async let completedJobsTask = try? ipp.getJobs(printer: printer, whichJobs: "completed", useTLS: printSettings.useIPPS)
+        async let bjnpTask = try? bjnp.getStatus(host: printer.preferredAddress, port: UInt16(printer.bjnpPrintPort))
+        async let scanCapsTask = try? wsd.getScannerElements(printer: printer)
+
+        let bjnpSnap = await bjnpTask
+        let activeJobs = await activeJobsTask ?? []
+        let completedJobs = await completedJobsTask ?? []
+        let scanCaps = await scanCapsTask
+
+        var merged = ippResp.map { ipp.parsePrinterSnapshot(from: $0) } ?? telemetry
+        if ippResp == nil && bjnpSnap == nil {
+            merged.operationalState = .offline
+            if let ippError, BonjourDiscovery.isLocalNetworkBlockedError(ippError) {
+                localNetworkBlocked = true
+                lastErrorMessage = "macOS blocked PixmaBar from reaching \(printer.preferredAddress). Turn on PixmaBar in System Settings → Privacy & Security → Local Network, then click Retry."
+            } else {
+                let errDetail = ippError?.localizedDescription ?? "No response"
+                lastErrorMessage = "Could not reach \(printer.preferredAddress) (\(errDetail))."
+            }
+        } else {
+            localNetworkBlocked = false
+            saveLastKnownPrinter(printer)
+        }
+
+        merged.activeJobs = activeJobs
+        merged.completedJobs = completedJobs
+        if let scanCaps { merged.scannerCapabilities = scanCaps }
+
+        if let bjnpSnap {
+            merged.bjnpStatus = bjnpSnap
+            // Enrich IPP cartridges with BJNP physical cartridge part numbers (CL-246 / PG-245) & CTK health!
+            if !bjnpSnap.cartridges.isEmpty {
+                var enriched: [InkCartridge] = []
+                for bCart in bjnpSnap.cartridges {
+                    var c = bCart
+                    if let ippMatch = merged.cartridges.first(where: { $0.slotCode == bCart.slotCode }) {
+                        c.hexColors = ippMatch.hexColors
+                        c.lowThreshold = ippMatch.lowThreshold
+                    }
+                    enriched.append(c)
+                }
+                merged.cartridges = enriched
+            }
+        }
+
+        let isReachable = (ippResp != nil || bjnpSnap != nil)
+
+        // Extended Advanced Inspector telemetry (fetched on first connect or when Advanced tab open)
+        if isReachable && (includeExtended || showAdvancedFeatures) {
+            async let pdcTask = try? wsd.getPrintDeviceCapabilitiesXML(printer: printer)
+            async let faxTask = try? wsd.getFaxStatus(printer: printer)
+            async let privetTask = try? privet.fetchInfo(printer: printer)
+
+            if let pdc = await pdcTask { merged.wsdPrintCapabilitiesXML = pdc }
+            if let fax = await faxTask { merged.wsdFaxState = fax }
+            if let pInfo = await privetTask {
+                merged.privetInfoJSON = pInfo.rawJSON
+                if !pInfo.xPrivetToken.isEmpty {
+                    merged.privetCapabilitiesJSON = try? await privet.fetchCapabilitiesJSON(printer: printer, token: pInfo.xPrivetToken)
+                }
+            }
+            cupsQueueInfo = CUPSBridge.inspectCanonQueue()
+        }
+
+        telemetry = merged
+        lastLivePulseAt = Date()
+
+        guard isReachable else { return }
+
+        // Start true hardware WS-Eventing push subscriptions (Print + Scan) once reachable!
+        ensurePushSubscribed(for: printer)
+
+        // Fetch real hardware icon once per host
+        if hasFetchedIconForHost != printer.preferredAddress {
+            if let iconData = try? await privet.fetchPrinterIcon(printer: printer, large: true),
+               let img = NSImage(data: iconData) {
+                printerIconImage = img
+                hasFetchedIconForHost = printer.preferredAddress
+            }
+        }
+
+        // Keep Remote UI status ALWAYS live (full snapshot on first connect/extended; fast prninfo_data pulse every cycle!)
+        if !isSavingRUI {
+            if ruiPassword.isEmpty {
+                ruiPassword = KeychainStore.loadPassword(account: ruiKeychainAccount(for: printer)) ?? "canon"
+            }
+            if ruiSnapshot == nil || includeExtended {
+                await refreshRemoteUI()
+            } else {
+                await refreshLiveMaintenanceStatusOnly()
+            }
+        }
+    }
+
+    // MARK: - Remote UI Settings & Maintenance
+
+    private func ruiKeychainAccount(for printer: DiscoveredPrinter) -> String {
+        printer.uuid.isEmpty ? printer.preferredAddress : printer.uuid
+    }
+
+    public func applyCustomPrinterPassword(_ password: String) async {
+        guard let printer = selectedPrinter else { return }
+        ruiPassword = password
+        _ = KeychainStore.savePassword(password, account: ruiKeychainAccount(for: printer))
+        await refreshRemoteUI()
+    }
+
+    /// Ultra-lightweight 1-CGI `prninfo_data.cgi` live status sync so Maintenance's status pill never goes stale.
+    public func refreshLiveMaintenanceStatusOnly() async {
+        guard let printer = selectedPrinter, !isSavingRUI else { return }
+        if ruiPassword.isEmpty {
+            ruiPassword = KeychainStore.loadPassword(account: ruiKeychainAccount(for: printer)) ?? "canon"
+        }
+        do {
+            let status = try await rui.fetchPrinterStatusOnly(printer: printer, password: ruiPassword)
+            if var snap = ruiSnapshot {
+                snap.printerStatus = status
+                snap.updatedAt = Date()
+                ruiSnapshot = snap
+            }
+            ruiAuthenticated = true
+            ruiNeedsCustomPassword = false
+        } catch RemoteUIError.unauthorized {
+            ruiAuthenticated = false
+            ruiNeedsCustomPassword = true
+        } catch {
+            // Silent on background pulse
+        }
+    }
+
+    /// 3-CGI live pulse (`prninfo_data` + Wi-Fi/LAN + Utilities) when actively viewing the Maintenance tab.
+    public func refreshLiveMaintenancePulse(fullIfMissing: Bool = false) async {
+        guard let printer = selectedPrinter, !isSavingRUI else { return }
+        if fullIfMissing && ruiSnapshot == nil {
+            await refreshRemoteUI()
+            return
+        }
+        if ruiPassword.isEmpty {
+            ruiPassword = KeychainStore.loadPassword(account: ruiKeychainAccount(for: printer)) ?? "canon"
+        }
+        do {
+            let pulse = try await rui.fetchLiveMaintenancePulse(printer: printer, password: ruiPassword)
+            var snap = ruiSnapshot ?? RUISnapshot()
+            snap.printerStatus = pulse.status
+            snap.lan = pulse.lan
+            snap.utilities = pulse.utilities
+            snap.updatedAt = Date()
+            ruiSnapshot = snap
+            ruiAuthenticated = true
+            ruiNeedsCustomPassword = false
+            lastLivePulseAt = Date()
+        } catch RemoteUIError.unauthorized {
+            ruiAuthenticated = false
+            ruiNeedsCustomPassword = true
+        } catch {
+            // Transient background pulse error
+        }
+    }
+
+    public func refreshRemoteUI() async {
+        guard let printer = selectedPrinter else { return }
+        if ruiPassword.isEmpty {
+            ruiPassword = KeychainStore.loadPassword(account: ruiKeychainAccount(for: printer)) ?? "canon"
+        }
+        isLoadingRUI = true
+        defer { isLoadingRUI = false }
+        do {
+            ruiSnapshot = try await rui.fetchFullSnapshot(printer: printer, password: ruiPassword)
+            ruiAuthenticated = true
+            ruiNeedsCustomPassword = false
+            ruiAuthError = nil
+        } catch RemoteUIError.unauthorized {
+            ruiAuthenticated = false
+            ruiNeedsCustomPassword = true
+            ruiAuthError = "Printer rejected the default password — enter the custom password set on your MX490."
+        } catch {
+            ruiStatusBanner = "Sync error: \(error.localizedDescription)"
+        }
+    }
+
+    public func saveQuietMode(_ draft: RUIUtilitiesSettings) async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        isSavingRUI = true; defer { isSavingRUI = false }
+        do {
+            try await rui.saveQuietMode(printer: printer, settings: draft, password: ruiPassword)
+            ruiStatusBanner = "Saved Quiet Mode (\(draft.quietMode.displayName))."
+            await refreshRemoteUI()
+        } catch {
+            ruiStatusBanner = "Quiet Mode error: \(error.localizedDescription)"
+        }
+    }
+
+    public func savePowerSave(_ draft: RUIUtilitiesSettings) async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        isSavingRUI = true; defer { isSavingRUI = false }
+        do {
+            try await rui.savePowerSave(printer: printer, settings: draft, password: ruiPassword)
+            ruiStatusBanner = "Saved Power Management settings."
+            await refreshRemoteUI()
+        } catch {
+            ruiStatusBanner = "Power settings error: \(error.localizedDescription)"
+        }
+    }
+
+    public func saveCustomPrintSettings(_ draft: RUIUtilitiesSettings) async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        isSavingRUI = true; defer { isSavingRUI = false }
+        do {
+            try await rui.saveCustomPrintSettings(printer: printer, settings: draft, password: ruiPassword)
+            ruiStatusBanner = "Saved Custom Hardware settings."
+            await refreshRemoteUI()
+        } catch {
+            ruiStatusBanner = "Custom settings error: \(error.localizedDescription)"
+        }
+    }
+
+    public func saveAirPrintSettings(_ draft: RUIAirPrintSettings) async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        isSavingRUI = true; defer { isSavingRUI = false }
+        do {
+            try await rui.saveAirPrintSettings(printer: printer, settings: draft, password: ruiPassword)
+            ruiStatusBanner = "Saved AirPrint settings."
+            await refreshRemoteUI()
+        } catch {
+            ruiStatusBanner = "AirPrint settings error: \(error.localizedDescription)"
+        }
+    }
+
+    public func saveDNSSettings(auto: Bool, primary: String, secondary: String) async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        isSavingRUI = true; defer { isSavingRUI = false }
+        do {
+            try await rui.saveDNSSettings(printer: printer, auto: auto, primary: primary, secondary: secondary, password: ruiPassword)
+            ruiStatusBanner = "Saved DNS settings."
+            await refreshRemoteUI()
+        } catch {
+            ruiStatusBanner = "DNS error: \(error.localizedDescription)"
+        }
+    }
+
+    public func saveProxySettings(enabled: Bool, address: String, port: String, authEnabled: Bool, username: String, proxyPassword: String) async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        isSavingRUI = true; defer { isSavingRUI = false }
+        do {
+            try await rui.saveProxySettings(
+                printer: printer, enabled: enabled, address: address, port: port,
+                authEnabled: authEnabled, username: username, proxyPassword: proxyPassword,
+                adminPassword: ruiPassword
+            )
+            ruiStatusBanner = "Saved HTTP Proxy settings."
+            await refreshRemoteUI()
+        } catch {
+            ruiStatusBanner = "Proxy error: \(error.localizedDescription)"
+        }
+    }
+
+    public func saveOperationRestrictions(_ restrictions: RUIOperationRestrictions) async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        do {
+            try await rui.saveOperationRestrictions(printer: printer, restrictions: restrictions, password: ruiPassword)
+            ruiStatusBanner = "Saved operation restrictions."
+            await refreshRemoteUI()
+        } catch {
+            ruiStatusBanner = "Restrictions error: \(error.localizedDescription)"
+        }
+    }
+
+    public func changeAdminPassword(newPassword: String, scope: String) async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        do {
+            try await rui.setAdminPassword(printer: printer, newPassword: newPassword, scope: scope, currentPassword: ruiPassword)
+            ruiPassword = newPassword
+            _ = KeychainStore.savePassword(newPassword, account: ruiKeychainAccount(for: printer))
+            ruiStatusBanner = "Updated ADMIN password and synced macOS Keychain."
+            await refreshRemoteUI()
+        } catch {
+            ruiStatusBanner = "Password update failed: \(error.localizedDescription)"
+        }
+    }
+
+    public func removeAdminPassword() async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        do {
+            try await rui.removeAdminPassword(printer: printer, currentPassword: ruiPassword)
+            KeychainStore.deletePassword(account: ruiKeychainAccount(for: printer))
+            ruiStatusBanner = "Removed administrator password restriction on printer."
+            await refreshRemoteUI()
+        } catch {
+            ruiStatusBanner = "Password removal failed: \(error.localizedDescription)"
+        }
+    }
+
+    public func createSelfSignedCertificate(_ request: RUITLSCertRequest) async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        ruiStatusBanner = "Generating self-signed RSA-\(request.keyBits) certificate on MX490 (may take up to 60s)…"
+        do {
+            try await rui.createSelfSignedCertificate(printer: printer, request: request, password: ruiPassword)
+            ruiStatusBanner = "Created self-signed TLS certificate. Restart LAN to activate it."
+            await refreshRemoteUI()
+        } catch {
+            ruiStatusBanner = "Certificate creation failed: \(error.localizedDescription)"
+        }
+    }
+
+    public func createCSR(_ request: RUITLSCertRequest) async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        ruiStatusBanner = "Generating Certificate Signing Request on MX490…"
+        do {
+            try await rui.createCSR(printer: printer, request: request, password: ruiPassword)
+            ruiStatusBanner = "Generated CSR on printer. You can now download it."
+            await refreshRemoteUI()
+        } catch {
+            ruiStatusBanner = "CSR creation failed: \(error.localizedDescription)"
+        }
+    }
+
+    public func downloadCSRData() async -> Data? {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return nil }
+        do {
+            let data = try await rui.downloadCSR(printer: printer, password: ruiPassword)
+            ruiStatusBanner = "Downloaded CSR (\(data.count) bytes)."
+            return data
+        } catch {
+            ruiStatusBanner = "CSR download failed: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    public func deleteCustomCertificate() async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        do {
+            try await rui.deleteCustomCertificate(printer: printer, password: ruiPassword)
+            ruiStatusBanner = "Deleted custom TLS certificate. Restart LAN to apply."
+            await refreshRemoteUI()
+        } catch {
+            ruiStatusBanner = "Certificate delete failed: \(error.localizedDescription)"
+        }
+    }
+
+    public func checkFirmwareUpdate() async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        ruiStatusBanner = "Checking Canon update server…"
+        do {
+            let res = try await rui.checkFirmwareUpdate(printer: printer, password: ruiPassword)
+            await refreshRemoteUI()
+            if var snap = ruiSnapshot {
+                snap.firmware.currentVersion = res.currentVersion
+                snap.firmware.latestVersion = res.latestVersion
+                snap.firmware.updateAvailable = res.updateAvailable
+                ruiSnapshot = snap
+            }
+            if res.updateAvailable {
+                ruiStatusBanner = "Firmware update available: \(res.currentVersion) → \(res.latestVersion) (from Canon server)."
+            } else {
+                ruiStatusBanner = "Firmware is up to date (\(res.currentVersion))."
+            }
+        } catch {
+            ruiStatusBanner = "Firmware check error: \(error.localizedDescription)"
+        }
+    }
+
+    public func startConfirmedFirmwareUpdate() async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        ruiStatusBanner = "Starting official Canon firmware update… Do NOT power off the printer."
+        do {
+            try await rui.startFirmwareUpdate(printer: printer, password: ruiPassword)
+            ruiStatusBanner = "Firmware update started on MX490. Monitor the printer LCD until it reboots."
+        } catch {
+            ruiStatusBanner = "Firmware update failed to start: \(error.localizedDescription)"
+        }
+    }
+
+    public func unregisterGoogleCloudPrint() async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        do {
+            try await rui.deleteGoogleCloudPrint(printer: printer, password: ruiPassword)
+            ruiStatusBanner = "Removed legacy Google Cloud Print registration."
+            await refreshRemoteUI()
+        } catch {
+            ruiStatusBanner = "GCP unregister error: \(error.localizedDescription)"
+        }
+    }
+
+    public func unregisterIJCloudPrint() async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        do {
+            try await rui.deleteIJCloudPrint(printer: printer, password: ruiPassword)
+            ruiStatusBanner = "Removed Canon IJ Cloud Printing Center registration."
+            await refreshRemoteUI()
+        } catch {
+            ruiStatusBanner = "IJ Cloud unregister error: \(error.localizedDescription)"
+        }
+    }
+
+    public func restartPrinterLAN() async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        do {
+            try await rui.restartLAN(printer: printer, password: ruiPassword)
+            ruiStatusBanner = "Printer LAN restart initiated (~15 seconds)."
+        } catch {
+            ruiStatusBanner = "LAN restart error: \(error.localizedDescription)"
+        }
+    }
+
+    public func recoverRemoteUIError() async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        do {
+            try await rui.recoverError(printer: printer, password: ruiPassword)
+            ruiStatusBanner = "Sent error recovery signal."
+            await refreshAll(includeExtended: true)
+        } catch {
+            ruiStatusBanner = "Recovery error: \(error.localizedDescription)"
+        }
+    }
+
+    public func executeConfirmedMaintenance(_ action: RUIMaintenanceAction) async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        activeMaintenanceAction = action
+        ruiStatusBanner = "Starting \(action.title)…"
+        do {
+            try await rui.startMaintenanceAction(printer: printer, action: action, password: ruiPassword)
+            maintenancePollTask?.cancel()
+            maintenancePollTask = Task { [weak self] in
+                guard let self else { return }
+                for _ in 0..<90 {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled else { break }
+                    do {
+                        let st = try await self.rui.pollJobStatus(printer: printer, password: self.ruiPassword)
+                        if st.state == .succeeded {
+                            self.activeMaintenanceAction = nil
+                            self.ruiStatusBanner = "\(action.title) completed successfully."
+                            await self.refreshAll(includeExtended: true)
+                            return
+                        } else if st.state == .failed {
+                            self.activeMaintenanceAction = nil
+                            self.ruiStatusBanner = "\(action.title) failed (\(st.warningID))."
+                            return
+                        }
+                    } catch {
+                        // Continue polling transiently
+                    }
+                }
+                self.activeMaintenanceAction = nil
+            }
+        } catch {
+            activeMaintenanceAction = nil
+            ruiStatusBanner = "\(action.title) failed: \(error.localizedDescription)"
+        }
+    }
+
+    public func cancelActiveMaintenanceJob() async {
+        guard let printer = selectedPrinter, ruiAuthenticated else { return }
+        maintenancePollTask?.cancel()
+        do {
+            try await rui.cancelMaintenanceJob(printer: printer, password: ruiPassword)
+            ruiStatusBanner = "Canceled active maintenance job."
+        } catch {
+            ruiStatusBanner = "Cancel failed: \(error.localizedDescription)"
+        }
+        activeMaintenanceAction = nil
+    }
+
+    // MARK: - Print Studio Actions (Zero Printing Without Explicit Confirmation!)
+
+    public func loadPrintDocument(url: URL) {
+        let src = PrintDocumentSource.from(url: url)
+        printSource = src
+        printPreviewPageIndex = 0
+        printTotalPages = max(1, DocumentRasterizer.pageCount(for: src))
+        printSettings.pageRangeStart = 1
+        printSettings.pageRangeEnd = printTotalPages
+        preflightResult = nil
+        printStatusBanner = nil
+        updatePrintPreview()
+    }
+
+    public func sendScannedPageToPrintStudio(_ page: ScannedPage) {
+        guard let cg = ScanImageProcessor.renderProcessedCGImage(for: page) else { return }
+        let rep = NSBitmapImageRep(cgImage: cg)
+        guard let jpegData = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92]) else { return }
+        let src = PrintDocumentSource.rawImageData(jpegData, suggestedName: "Scanned Page \(page.pageNumber).jpg")
+        printSource = src
+        printPreviewPageIndex = 0
+        printTotalPages = 1
+        printSettings.pageRangeStart = 1
+        printSettings.pageRangeEnd = 1
+        preflightResult = nil
+        printStatusBanner = "Loaded Scanned Page \(page.pageNumber) into Print Studio."
+        selectedTab = .print
+        updatePrintPreview()
+    }
+
+    public func updatePrintPreview() {
+        guard let source = printSource else {
+            printPreviewImage = nil
+            return
+        }
+        let pageIdx = max(0, min(printPreviewPageIndex, max(0, printTotalPages - 1)))
+        let settingsSnapshot = effectivePrintSettings
+        isRenderingPreview = true
+
+        Task.detached(priority: .userInitiated) {
+            let rendered = try? DocumentRasterizer.renderPreviewImage(
+                source: source,
+                pageIndex: pageIdx,
+                settings: settingsSnapshot,
+                previewMaxPixelHeight: 820
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isRenderingPreview = false
+                if let cg = rendered {
+                    self.printPreviewImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                }
+            }
+        }
+    }
+
+    /// 100% NON-DESTRUCTIVE dry-run: rasterizes locally + calls IPP `Validate-Job` without printing!
+    public func runPrintPreflight() async {
+        guard let printer = selectedPrinter, let source = printSource else { return }
+        isPreflightingPrint = true
+        printStatusBanner = nil
+        defer { isPreflightingPrint = false }
+
+        let settings = effectivePrintSettings
+        do {
+            let payload = try await Task.detached(priority: .userInitiated) {
+                try DocumentRasterizer.buildPrintPayload(source: source, settings: settings)
+            }.value
+
+            let resp = try await ipp.validateJob(
+                printer: printer,
+                settings: settings,
+                documentFormat: payload.mimeType,
+                jobName: source.displayName
+            )
+
+            var warnings: [String] = []
+            if !settings.colorMode.rendersGrayscale, let colorInk = telemetry.colorCartridge, colorInk.isLow {
+                warnings.append("Color cartridge (\(colorInk.modelPartNumber ?? "CL-246")) is at \(colorInk.levelPercent)% (\(colorInk.health.displayLabel)).")
+            }
+            if settings.borderless && !settings.mediaSize.supportsBorderless {
+                warnings.append("\(settings.mediaSize.shortName) does not support borderless — standard margins applied.")
+            }
+            if resp.statusCode == 0x0001 {
+                warnings.append("Printer accepted job with attribute substitution (IPP 0x0001 — normal for MX490 photo/media presets).")
+            }
+
+            preflightResult = PrintPreflightResult(
+                formatUsed: payload.mimeType,
+                pageCount: payload.pageCount,
+                pixelWidth: payload.pixelWidth,
+                pixelHeight: payload.pixelHeight,
+                payloadBytes: payload.data.count,
+                ippValidationStatus: resp.statusCode,
+                ippValidationMessage: resp.statusDescription,
+                warnings: warnings
+            )
+            printStatusBanner = "Preflight passed (\(payload.mimeType), \(payload.pageCount)p, \(ByteCountFormatter.string(fromByteCount: Int64(payload.data.count), countStyle: .file)))."
+        } catch {
+            printStatusBanner = "Preflight error: \(error.localizedDescription)"
+        }
+    }
+
+    /// Executes physical print ONLY after user clicks explicit "Confirm & Print" inside the modal sheet.
+    public func executeConfirmedPrint() async {
+        guard let printer = selectedPrinter, let source = printSource else { return }
+        showPrintConfirmSheet = false
+        isSubmittingPrint = true
+        printStatusBanner = "Rasterizing \(source.displayName) at 600 DPI…"
+        defer { isSubmittingPrint = false }
+
+        let settings = effectivePrintSettings
+        do {
+            let payload = try await Task.detached(priority: .userInitiated) {
+                try DocumentRasterizer.buildPrintPayload(source: source, settings: settings)
+            }.value
+
+            printStatusBanner = "Creating IPP job…"
+            let created = try await ipp.createJob(
+                printer: printer,
+                settings: settings,
+                jobName: source.displayName
+            )
+            lastSubmittedJobID = created.jobID
+
+            printStatusBanner = "Streaming \(ByteCountFormatter.string(fromByteCount: Int64(payload.data.count), countStyle: .file)) (\(payload.mimeType))…"
+            let sendResp = try await ipp.sendDocument(
+                printer: printer,
+                jobID: created.jobID,
+                documentFormat: payload.mimeType,
+                documentData: payload.data,
+                documentName: source.displayName,
+                useTLS: settings.useIPPS
+            )
+            if sendResp.isSuccess {
+                printStatusBanner = "Sent Job #\(created.jobID) (\(payload.pageCount) page\(payload.pageCount == 1 ? "" : "s"))."
+            } else {
+                printStatusBanner = "Printer returned \(sendResp.statusDescription) for Job #\(created.jobID)."
+            }
+            await refreshAll(includeExtended: false)
+        } catch {
+            printStatusBanner = "Print failed: \(error.localizedDescription)"
+        }
+    }
+
+    public func cancelPrintJob(jobID: Int) async {
+        guard let printer = selectedPrinter else { return }
+        do {
+            _ = try await ipp.cancelJob(printer: printer, jobID: jobID, useTLS: printSettings.useIPPS)
+            printStatusBanner = "Canceled Job #\(jobID)."
+            await refreshAll(includeExtended: false)
+        } catch {
+            printStatusBanner = "Cancel failed: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Scan Studio Actions (Zero-Driver WSD Scan)
+
+    public func validateCurrentScanTicket() async {
+        guard let printer = selectedPrinter else { return }
+        do {
+            let caps = telemetry.scannerCapabilities ?? .mx490Default
+            let res = try await wsd.validateScanTicket(printer: printer, settings: scanSettings, capabilities: caps)
+            scanValidationResult = res
+            scanProgressMessage = "Validated: \(res.pixelsPerLine) × \(res.numberOfLines) px"
+        } catch {
+            scanProgressMessage = "Validation error: \(error.localizedDescription)"
+        }
+    }
+
+    public func startScan() async {
+        guard let printer = selectedPrinter, !isScanning else { return }
+        isScanning = true
+        scanProgressMessage = "Initializing WSD Scan (\(scanSettings.source.rawValue), \(scanSettings.dpi.rawValue) DPI)…"
+        defer {
+            isScanning = false
+            activeScanJobID = nil
+        }
+
+        let caps = telemetry.scannerCapabilities ?? .mx490Default
+        do {
+            let handle = try await wsd.createScanJob(printer: printer, settings: scanSettings, capabilities: caps)
+            activeScanJobID = handle.jobID
+
+            let maxPages = (scanSettings.source == .adf && scanSettings.scanAllADFPages) ? 50 : 1
+            var acquiredInBatch = 0
+
+            for pageIdx in 1...maxPages {
+                scanProgressMessage = scanSettings.source == .adf
+                    ? "Scanning ADF sheet \(pageIdx)…"
+                    : "Scanning flatbed at \(scanSettings.dpi.rawValue) DPI…"
+                do {
+                    let jpegData = try await wsd.retrieveImage(
+                        printer: printer,
+                        jobID: handle.jobID,
+                        jobToken: handle.jobToken,
+                        documentName: "scan_\(pageIdx).jpg"
+                    )
+                    let page = ScannedPage(
+                        pageNumber: scannedPages.count + 1,
+                        rawJPEGData: jpegData,
+                        dpi: scanSettings.dpi.rawValue,
+                        postColorMode: scanSettings.postColorMode
+                    )
+                    scannedPages.append(page)
+                    selectedScannedPageID = page.id
+                    acquiredInBatch += 1
+                } catch WSDError.noImagesAvailable {
+                    break
+                }
+            }
+            scanProgressMessage = acquiredInBatch > 0
+                ? "Acquired \(acquiredInBatch) page\(acquiredInBatch == 1 ? "" : "s")."
+                : "No pages returned (check document in \(scanSettings.source.rawValue))."
+        } catch {
+            scanProgressMessage = "Scan error: \(error.localizedDescription)"
+        }
+    }
+
+    public func cancelActiveScan() async {
+        guard let printer = selectedPrinter, let jid = activeScanJobID else { return }
+        try? await wsd.cancelScanJob(printer: printer, jobID: jid)
+        scanProgressMessage = "Canceled scan job #\(jid)."
+        isScanning = false
+        activeScanJobID = nil
+    }
+
+    public func updateSelectedScannedPage(_ transform: (inout ScannedPage) -> Void) {
+        guard let id = selectedScannedPageID,
+              let idx = scannedPages.firstIndex(where: { $0.id == id }) else { return }
+        transform(&scannedPages[idx])
+    }
+
+    public func deleteScannedPage(id: UUID) {
+        scannedPages.removeAll { $0.id == id }
+        for i in scannedPages.indices {
+            scannedPages[i].pageNumber = i + 1
+        }
+        if selectedScannedPageID == id {
+            selectedScannedPageID = scannedPages.last?.id
+        }
+    }
+
+    // MARK: - Advanced Hardware Actions
+
+    public func identifyPrinter(action: String) async {
+        guard let printer = selectedPrinter else { return }
+        _ = try? await ipp.identifyPrinter(printer: printer, action: action, useTLS: printSettings.useIPPS)
+    }
+
+    public func registerAirPrintQueue() -> String {
+        guard let printer = selectedPrinter else { return "No printer selected." }
+        let result = CUPSBridge.registerAirPrintQueue(printer: printer)
+        cupsQueueInfo = CUPSBridge.inspectCanonQueue()
+        return result.message
+    }
+
+    public func clearProtocolLogs() async {
+        await ProtocolLogStore.shared.clear()
+    }
+
+    // MARK: - Human-Readable Diagnostics & Deep-Link Navigation
+
+    /// Synthesizes live IPP, BJNP (`BSCCe`), WSD, and Remote UI telemetry into clear,
+    /// plain-English diagnostics with direct one-click jumps to the relevant setting or action.
+    public var activeDiagnostics: [PrinterDiagnostic] {
+        var items: [PrinterDiagnostic] = []
+
+        // 1. macOS Local Network privacy block
+        if localNetworkBlocked {
+            items.append(PrinterDiagnostic(
+                id: "local-network-blocked",
+                severity: .critical,
+                iconName: "network.slash",
+                title: "macOS Local Network Access Blocked",
+                code: "NSURLError -1009 / PolicyDenied",
+                explanation: "macOS is blocking PixmaBar from reaching \(selectedPrinter?.preferredAddress ?? "your Canon MX490"). Enable PixmaBar in System Settings → Privacy & Security → Local Network.",
+                primaryActionTitle: "Open Local Network Settings",
+                primaryAction: .openLocalNetworkSettings,
+                secondaryActionTitle: "Retry Connection",
+                secondaryAction: .rescanNetwork
+            ))
+            return items
+        }
+
+        // 2. Printer offline / unreachable
+        if telemetry.operationalState == .offline || selectedPrinter == nil {
+            items.append(PrinterDiagnostic(
+                id: "printer-offline",
+                severity: .critical,
+                iconName: "wifi.exclamationmark",
+                title: "Canon MX490 Is Unreachable",
+                code: selectedPrinter?.preferredAddress,
+                explanation: lastErrorMessage ?? "The printer did not respond on Wi-Fi. It may be powered off (Auto Power Off) or disconnected from Wi-Fi.",
+                primaryActionTitle: "Re-Scan Network",
+                primaryAction: .rescanNetwork
+            ))
+            return items
+        }
+
+        // 3. Cover open
+        let reasonsLower = telemetry.stateReasons.map { $0.lowercased() }
+        if telemetry.bjnpStatus?.isCoverOpen == true || reasonsLower.contains(where: { $0.contains("cover-open") || $0.contains("door-open") }) {
+            items.append(PrinterDiagnostic(
+                id: "cover-open",
+                severity: .critical,
+                iconName: "rectangle.topthird.inset.filled",
+                title: "Printer Cover Is Open",
+                code: "cover-open",
+                explanation: "Close the MX490 top cartridge access cover so printing and scanning can resume."
+            ))
+        }
+
+        // 4. Paper empty / jam / media mismatch
+        if reasonsLower.contains(where: { $0.contains("media-jam") }) {
+            items.append(PrinterDiagnostic(
+                id: "media-jam",
+                severity: .critical,
+                iconName: "exclamationmark.triangle.fill",
+                title: "Paper Jam Detected",
+                code: "media-jam",
+                explanation: "Clear any jammed paper from the front tray or rear transport, then run Paper Feed Roller Cleaning if jams recur.",
+                primaryActionTitle: "Open Roller Cleaning",
+                primaryAction: .openMaintenance(.maintenanceActions)
+            ))
+        } else if reasonsLower.contains(where: { $0.contains("media-empty") || $0.contains("media-needed") }) {
+            items.append(PrinterDiagnostic(
+                id: "media-empty",
+                severity: .warning,
+                iconName: "tray.fill",
+                title: "Paper Tray Empty or Size Mismatch",
+                code: "media-empty",
+                explanation: "Load plain Letter/A4 paper into the front cassette, or toggle Paper Setting Mismatch Detection in Custom Hardware Settings.",
+                primaryActionTitle: "Custom Hardware Settings",
+                primaryAction: .openMaintenance(.customSettings)
+            ))
+        }
+
+        // 5. Low / empty ink cartridges & Canon BJNP DWS code
+        let dwsCode = telemetry.bjnpStatus?.warningCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var suppressedColorInkWarning = false
+        for cart in telemetry.cartridges where cart.isLow {
+            let model = cart.modelPartNumber ?? cart.slotCode
+            let dwsLabel = (dwsCode != nil && !dwsCode!.isEmpty) ? "Canon DWS:\(dwsCode!)" : "marker-supply-low"
+            if cart.isColor {
+                if blackAndWhiteOnlyMode {
+                    suppressedColorInkWarning = true
+                    continue
+                }
+                let bkOK = (telemetry.blackCartridge?.levelPercent ?? 0) > 15
+                let extra = bkOK
+                    ? " Black (\(telemetry.blackCartridge?.modelPartNumber ?? "PG-245")) still has \(telemetry.blackCartridge?.levelPercent ?? 0)% — you can switch to Black & White Only Mode and keep printing without replacing Color."
+                    : " Both cartridges are low; replace them soon to avoid blank output."
+                items.append(PrinterDiagnostic(
+                    id: "ink-\(cart.slotCode)",
+                    severity: .warning,
+                    iconName: "drop.triangle.fill",
+                    title: "\(cart.name) Ink \(cart.health.displayLabel) (\(model) · \(cart.levelPercent)%)",
+                    code: dwsLabel,
+                    explanation: "This is what triggers the Attention badge and Canon code \(dwsLabel).\(extra)",
+                    primaryActionTitle: bkOK ? "Enable B&W Only Mode" : "Open Maintenance",
+                    primaryAction: bkOK ? .toggleBlackAndWhiteOnlyMode : .openMaintenance(.maintenanceActions),
+                    secondaryActionTitle: bkOK ? "Print Head Maintenance" : nil,
+                    secondaryAction: bkOK ? .openMaintenance(.maintenanceActions) : nil
+                ))
+            } else {
+                items.append(PrinterDiagnostic(
+                    id: "ink-\(cart.slotCode)",
+                    severity: .warning,
+                    iconName: "drop.triangle.fill",
+                    title: "\(cart.name) Ink \(cart.health.displayLabel) (\(model) · \(cart.levelPercent)%)",
+                    code: dwsLabel,
+                    explanation: "Black ink cartridge \(model) is running low. Replace it soon and run a Nozzle Check in Maintenance if text fades.",
+                    primaryActionTitle: "Print Head Maintenance",
+                    primaryAction: .openMaintenance(.maintenanceActions)
+                ))
+            }
+        }
+
+        if blackAndWhiteOnlyMode {
+            let cupsNote = cupsMonochromeSynced
+                ? "macOS ⌘P queue defaulted to Grayscale."
+                : "PixmaBar prints locked to PG-245 Black."
+            items.append(PrinterDiagnostic(
+                id: "bw-only-active",
+                severity: .info,
+                iconName: "circle.lefthalf.filled",
+                title: "Black & White Only Mode Active",
+                code: "PG-245 Black · Plain Paper",
+                explanation: "\(cupsNote) Color ink alerts (CL-246) are silenced. Keep the empty color cartridge physically installed so the MX490 continues printing.",
+                primaryActionTitle: "Disable B&W Only Mode",
+                primaryAction: .toggleBlackAndWhiteOnlyMode
+            ))
+        }
+
+        // Standalone unknown DWS warning if not explained by ink (or suppressed color ink warning in B&W Only mode)
+        let isColorOnlyInkDWS = suppressedColorInkWarning && (dwsCode == "1499" || dwsCode == "1600" || dwsCode == "1688")
+        if let dws = dwsCode, !dws.isEmpty, !isColorOnlyInkDWS, !items.contains(where: { $0.id.hasPrefix("ink-") }) {
+            items.append(PrinterDiagnostic(
+                id: "dws-\(dws)",
+                severity: .warning,
+                iconName: "exclamationmark.triangle.fill",
+                title: "Canon Hardware Warning (\(dws))",
+                code: "BJNP DWS:\(dws)",
+                explanation: Self.describeCanonDWSCode(dws),
+                primaryActionTitle: "Open Maintenance",
+                primaryAction: .openMaintenance(.maintenanceActions),
+                secondaryActionTitle: "Error Recovery",
+                secondaryAction: .recoverError
+            ))
+        }
+
+        // 6. Remote UI LCD Panel Notice (`BST_STATE` 3 or 4)
+        if let st = ruiSnapshot?.printerStatus, st.requiresPanelAttention {
+            items.append(PrinterDiagnostic(
+                id: "rui-bst-\(st.bstState)",
+                severity: st.bstState == 3 ? .critical : .warning,
+                iconName: "display.trianglebadge.exclamationmark",
+                title: "Printer LCD Notice (\(st.displayStatus))",
+                code: "BST_STATE=\(st.bstState) · \(st.warningID)",
+                explanation: st.warningID == "WARNING_NETWORK_UPDATE_INFO"
+                    ? "The MX490 has a pending firmware update notice on its LCD screen, which can temporarily pause settings writes. Running a Firmware Check clears it."
+                    : "The printer is displaying a prompt on its LCD panel. Check the printer or send Error Recovery.",
+                primaryActionTitle: st.warningID == "WARNING_NETWORK_UPDATE_INFO" ? "Check Firmware & Clear" : "Send Error Recovery",
+                primaryAction: st.warningID == "WARNING_NETWORK_UPDATE_INFO" ? .checkFirmwareAndClearNotice : .recoverError,
+                secondaryActionTitle: "Open Firmware Settings",
+                secondaryAction: .openMaintenance(.firmwareCloud)
+            ))
+        }
+
+        // 7. Active print / maintenance operation
+        if let activeJob = telemetry.activeJobs.first {
+            items.append(PrinterDiagnostic(
+                id: "active-job-\(activeJob.id)",
+                severity: .info,
+                iconName: "printer.dotmatrix.filled.and.paper",
+                title: "Printing Job #\(activeJob.id): \(activeJob.name)",
+                code: "\(activeJob.impressionsCompleted)/\(max(1, activeJob.impressions)) pages",
+                explanation: "The MX490 is currently printing this job.",
+                primaryActionTitle: "Cancel Job #\(activeJob.id)",
+                primaryAction: .cancelActiveJob(activeJob.id)
+            ))
+        } else if telemetry.operationalState == .processing || ruiSnapshot?.printerStatus.bstState == 2 {
+            items.append(PrinterDiagnostic(
+                id: "busy-operation",
+                severity: .info,
+                iconName: "gearshape.2.fill",
+                title: "Printer Is Currently In Operation",
+                code: ruiSnapshot?.printerStatus.displayStatus ?? "Busy",
+                explanation: "The MX490 is finishing a print, scan, head park, or internal cleaning cycle. It will automatically flip back to Ready when idle.",
+                primaryActionTitle: "Open Protocol Log",
+                primaryAction: .openInspectorTraffic
+            ))
+        }
+
+        // 8. Official Canon firmware update available
+        if let fw = ruiSnapshot?.firmware, fw.updateAvailable {
+            items.append(PrinterDiagnostic(
+                id: "firmware-update",
+                severity: .info,
+                iconName: "arrow.down.circle.fill",
+                title: "Canon Firmware Update Available (\(fw.currentVersion) → \(fw.latestVersion))",
+                code: "Official Canon Server",
+                explanation: "A newer firmware version (\(fw.latestVersion)) is available on Canon's update server.",
+                primaryActionTitle: "Open Firmware Update",
+                primaryAction: .openMaintenance(.firmwareCloud)
+            ))
+        }
+
+        // 9. Weak Wi-Fi signal
+        if let lan = ruiSnapshot?.lan, lan.signalStrength > 0, lan.signalStrength < 50 {
+            items.append(PrinterDiagnostic(
+                id: "weak-wifi",
+                severity: .warning,
+                iconName: "wifi.exclamationmark",
+                title: "Weak Wi-Fi Signal (\(lan.signalStrength)%)",
+                code: "\(lan.ssid) · \(lan.linkSpeedMbps) Mbps",
+                explanation: "Signal strength to '\(lan.ssid)' is low, which can slow down 600 DPI printing and scanning.",
+                primaryActionTitle: "Inspect Wi-Fi & LAN",
+                primaryAction: .openMaintenance(.wifi)
+            ))
+        }
+
+        // 10. All clear!
+        if items.isEmpty {
+            items.append(PrinterDiagnostic(
+                id: "all-clear",
+                severity: .ok,
+                iconName: "checkmark.seal.fill",
+                title: "Everything Looks Healthy",
+                code: "Ready · FW \(telemetry.firmwareVersion)",
+                explanation: "Your Canon MX490 is idle, accepting jobs, and all protocols (IPP, BJNP, WSD Scan/Push, Remote UI) are healthy.",
+                primaryActionTitle: "Open Maintenance",
+                primaryAction: .openMaintenance(.maintenanceActions)
+            ))
+        }
+
+        return items.sorted { $0.severity > $1.severity }
+    }
+
+    public func navigateToMaintenance(section: MaintenanceSectionAnchor) {
+        if section.requiresAdvanced && !showAdvancedFeatures {
+            showAdvancedFeatures = true
+        }
+        onOpenStudioWindow?(.maintenance)
+        selectedTab = .maintenance
+        highlightedMaintenanceSection = section
+        highlightClearTask?.cancel()
+        highlightClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard !Task.isCancelled else { return }
+            self?.highlightedMaintenanceSection = nil
+        }
+    }
+
+    public func performDiagnosticAction(_ action: DiagnosticAction) {
+        switch action {
+        case .openPrintMonochrome:
+            printSettings.colorMode = .monochrome
+            onOpenStudioWindow?(.print)
+            selectedTab = .print
+        case .toggleBlackAndWhiteOnlyMode:
+            blackAndWhiteOnlyMode.toggle()
+        case .openMaintenance(let section):
+            navigateToMaintenance(section: section)
+        case .openScan:
+            onOpenStudioWindow?(.scan)
+            selectedTab = .scan
+        case .openInspectorTraffic:
+            showAdvancedFeatures = true
+            onOpenStudioWindow?(.advanced)
+            selectedTab = .advanced
+        case .openLocalNetworkSettings:
+            openLocalNetworkPrivacySettings()
+        case .checkFirmwareAndClearNotice:
+            navigateToMaintenance(section: .firmwareCloud)
+            Task { await checkFirmwareUpdate() }
+        case .recoverError:
+            Task { await recoverRemoteUIError() }
+        case .rescanNetwork:
+            Task { await rescanNetwork() }
+        case .cancelActiveJob(let jobID):
+            Task { await cancelPrintJob(jobID: jobID) }
+        }
+    }
+
+    private static func describeCanonDWSCode(_ code: String) -> String {
+        switch code {
+        case "1499", "1600":
+            return "Ink cartridge is running low. You can keep printing until quality degrades, then replace the cartridge."
+        case "1688":
+            return "Ink has run out. Replace the empty cartridge or hold the Stop button on the printer for 5 seconds to disable ink level detection."
+        case "1000":
+            return "Out of paper in the front cassette. Load paper and press OK on the printer."
+        case "1200":
+            return "Printer cover is open. Close the top cover to resume."
+        case "1300":
+            return "Paper jam inside the feed path. Clear jammed sheets carefully."
+        case "1401", "1403":
+            return "FINE cartridge is not installed properly or cannot be recognized. Reseat the cartridge."
+        default:
+            return "Canon hardware warning code \(code) reported via BJNP BSCCe telemetry."
+        }
+    }
+}
