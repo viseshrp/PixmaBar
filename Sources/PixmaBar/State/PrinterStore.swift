@@ -7,6 +7,7 @@ public enum StudioTab: String, CaseIterable, Identifiable {
     case overview = "Overview"
     case print = "Print"
     case scan = "Scan"
+    case usage = "Usage"
     case maintenance = "Maintenance"
     case advanced = "Inspector"
 
@@ -16,6 +17,7 @@ public enum StudioTab: String, CaseIterable, Identifiable {
         case .overview: return "printer.filled.and.paper"
         case .print: return "doc.text.image"
         case .scan: return "scanner"
+        case .usage: return "chart.xyaxis.line"
         case .maintenance: return "wrench.adjustable.fill"
         case .advanced: return "waveform.path.ecg.rectangle"
         }
@@ -172,11 +174,18 @@ public final class PrinterStore {
         didSet {
             if selectedTab == .maintenance {
                 Task { await self.refreshLiveMaintenancePulse(fullIfMissing: true) }
+            } else if selectedTab == .usage {
+                Task { await self.syncCUPSJobHistory() }
             }
         }
     }
     public var highlightedMaintenanceSection: MaintenanceSectionAnchor?
     private var highlightClearTask: Task<Void, Never>?
+
+    // MARK: - Usage Statistics & Persistent History
+    public var usageDatabase: UsageHistoryDatabase = UsageHistoryDatabase()
+    public var isSyncingUsageHistory: Bool = false
+    private let usageStore = UsageHistoryStore()
 
     // MARK: - Print Studio State
     public var printSource: PrintDocumentSource?
@@ -244,12 +253,129 @@ public final class PrinterStore {
         let styleRaw = UserDefaults.standard.string(forKey: "pixmabar.menuBarStyle") ?? MenuBarDisplayStyle.barsOnly.rawValue
         self.menuBarStyle = MenuBarDisplayStyle(rawValue: styleRaw) ?? .barsOnly
         self.blackAndWhiteOnlyMode = UserDefaults.standard.bool(forKey: "pixmabar.bwOnlyMode")
+        self.usageDatabase = usageStore.snapshot()
 
         applyBlackAndWhiteConstraints()
         startLogSubscription()
         restartPollingTimer()
         startFastLiveHeartbeat()
         refreshCUPSColorState(applyIfBWOnly: blackAndWhiteOnlyMode)
+        Task { await self.syncCUPSJobHistory() }
+    }
+
+    // MARK: - Usage Statistics Recording & Analytics
+
+    private var currentPrinterKey: String {
+        selectedPrinter?.uuid.isEmpty == false
+            ? selectedPrinter!.uuid
+            : (selectedPrinter?.preferredAddress ?? "canon-mx490")
+    }
+
+    public func usageAnalytics(
+        range: UsageTimeRange,
+        colorFilter: UsageColorFilter
+    ) -> UsageAnalyticsSnapshot {
+        UsageAnalyticsEngine.compute(
+            database: usageDatabase,
+            range: range,
+            colorFilter: colorFilter,
+            liveBlackPercent: telemetry.blackCartridge?.levelPercent,
+            liveColorPercent: telemetry.colorCartridge?.levelPercent,
+            liveWiFiPercent: ruiSnapshot?.lan.signalStrength
+        )
+    }
+
+    public func recordCurrentTelemetrySample(force: Bool = false) {
+        guard telemetry.operationalState != .offline,
+              let bk = telemetry.blackCartridge,
+              let cl = telemetry.colorCartridge else { return }
+        let changed = usageStore.recordInkSample(
+            printerKey: currentPrinterKey,
+            blackPercent: bk.levelPercent,
+            colorPercent: cl.levelPercent,
+            blackHealth: bk.health.rawValue,
+            colorHealth: cl.health.rawValue,
+            blackModel: bk.modelPartNumber ?? "PG-245",
+            colorModel: cl.modelPartNumber ?? "CL-246",
+            wifiSignalPercent: ruiSnapshot?.lan.signalStrength,
+            uptimeSeconds: telemetry.uptimeSeconds,
+            bwOnlyMode: blackAndWhiteOnlyMode,
+            force: force
+        )
+        if changed {
+            usageDatabase = usageStore.snapshot()
+        }
+    }
+
+    private func recordIPPCompletedJobs(_ jobs: [PrintJobRecord]) {
+        guard !jobs.isEmpty else { return }
+        let now = Date()
+        let key = currentPrinterKey
+        let mapped: [UsageJobRecord] = jobs.compactMap { j in
+            guard !j.isActive else { return nil }
+            let ago = TimeInterval(j.completedAgoSeconds ?? 0)
+            let completedAt = now.addingTimeInterval(-ago)
+            let dur: TimeInterval
+            if let c = j.timeAtCreation, let d = j.timeAtCompleted, d >= c {
+                dur = TimeInterval(d - c)
+            } else {
+                dur = 0
+            }
+            let startedAt = completedAt.addingTimeInterval(-dur)
+            let bucketDay = Int(completedAt.timeIntervalSince1970 / 3600)
+            return UsageJobRecord(
+                id: "ipp:\(key):\(j.id):\(bucketDay)",
+                jobID: j.id,
+                printerKey: key,
+                name: j.name.isEmpty ? "Print Job #\(j.id)" : j.name,
+                appName: nil,
+                userName: j.userName,
+                startedAt: startedAt,
+                completedAt: completedAt,
+                pages: max(1, max(j.impressionsCompleted, j.impressions)),
+                copies: 1,
+                colorCategory: UsageColorCategory.classify(colorMode: j.colorMode),
+                mediaSize: "Letter",
+                payloadKB: 0,
+                source: .printerIPP,
+                state: j.stateDisplayName
+            )
+        }
+        if usageStore.upsertJobs(mapped) {
+            usageDatabase = usageStore.snapshot()
+        }
+    }
+
+    public func syncCUPSJobHistory() async {
+        guard !isSyncingUsageHistory else { return }
+        isSyncingUsageHistory = true
+        defer { isSyncingUsageHistory = false }
+
+        let key = currentPrinterKey
+        let queue = await Task.detached(priority: .utility) {
+            CUPSBridge.inspectCanonQueue()
+        }.value
+        if let queue {
+            cupsQueueInfo = queue
+            let fetched = await CUPSBridge.fetchCompletedJobs(queueName: queue.queueName, printerKey: key)
+            if usageStore.upsertJobs(fetched) {
+                usageDatabase = usageStore.snapshot()
+            }
+        }
+    }
+
+    public func exportUsageCSVString() -> String {
+        usageStore.exportCSV()
+    }
+
+    public func exportUsageJSONData() throws -> Data {
+        try usageStore.exportJSON()
+    }
+
+    public func clearUsageHistory() {
+        usageStore.clearAll()
+        usageDatabase = usageStore.snapshot()
+        recordCurrentTelemetrySample(force: true)
     }
 
     /// Ensures Print Studio settings respect Black & White Only constraints (no color, no photo paper, no borderless).
@@ -724,6 +850,13 @@ public final class PrinterStore {
 
         guard isReachable else { return }
 
+        // Persist real-time ink level changes + printer completed jobs into Usage History
+        recordCurrentTelemetrySample(force: usageDatabase.inkSamples.isEmpty)
+        recordIPPCompletedJobs(merged.completedJobs)
+        if includeExtended {
+            Task { await self.syncCUPSJobHistory() }
+        }
+
         // Start true hardware WS-Eventing push subscriptions (Print + Scan) once reachable!
         ensurePushSubscribed(for: printer)
 
@@ -1087,11 +1220,28 @@ public final class PrinterStore {
                         if st.state == .succeeded {
                             self.activeMaintenanceAction = nil
                             self.ruiStatusBanner = "\(action.title) completed successfully."
+                            self.usageStore.recordMaintenance(UsageMaintenanceRecord(
+                                printerKey: self.currentPrinterKey,
+                                actionID: action.rawValue,
+                                title: action.title,
+                                usesPaper: action.usesPaper,
+                                succeeded: true
+                            ))
+                            self.usageDatabase = self.usageStore.snapshot()
                             await self.refreshAll(includeExtended: true)
+                            self.recordCurrentTelemetrySample(force: true)
                             return
                         } else if st.state == .failed {
                             self.activeMaintenanceAction = nil
                             self.ruiStatusBanner = "\(action.title) failed (\(st.warningID))."
+                            self.usageStore.recordMaintenance(UsageMaintenanceRecord(
+                                printerKey: self.currentPrinterKey,
+                                actionID: action.rawValue,
+                                title: action.title,
+                                usesPaper: action.usesPaper,
+                                succeeded: false
+                            ))
+                            self.usageDatabase = self.usageStore.snapshot()
                             return
                         }
                     } catch {
@@ -1254,6 +1404,27 @@ public final class PrinterStore {
             )
             if sendResp.isSuccess {
                 printStatusBanner = "Sent Job #\(created.jobID) (\(payload.pageCount) page\(payload.pageCount == 1 ? "" : "s"))."
+                let now = Date()
+                let rec = UsageJobRecord(
+                    id: "direct:\(currentPrinterKey):\(created.jobID):\(Int(now.timeIntervalSince1970))",
+                    jobID: created.jobID,
+                    printerKey: currentPrinterKey,
+                    name: source.displayName,
+                    appName: "PixmaBar",
+                    userName: NSUserName(),
+                    startedAt: now,
+                    completedAt: now,
+                    pages: max(1, payload.pageCount * settings.clampedCopies),
+                    copies: settings.clampedCopies,
+                    colorCategory: settings.colorMode.rendersGrayscale ? .blackAndWhite : .color,
+                    mediaSize: settings.mediaSize.shortName,
+                    payloadKB: max(1, payload.data.count / 1024),
+                    source: .pixmaBarDirect,
+                    state: "Sent"
+                )
+                if usageStore.upsertJobs([rec]) {
+                    usageDatabase = usageStore.snapshot()
+                }
             } else {
                 printStatusBanner = "Printer returned \(sendResp.statusDescription) for Job #\(created.jobID)."
             }
@@ -1332,6 +1503,16 @@ public final class PrinterStore {
             scanProgressMessage = acquiredInBatch > 0
                 ? "Acquired \(acquiredInBatch) page\(acquiredInBatch == 1 ? "" : "s")."
                 : "No pages returned (check document in \(scanSettings.source.rawValue))."
+            if acquiredInBatch > 0 {
+                usageStore.recordScan(UsageScanRecord(
+                    printerKey: currentPrinterKey,
+                    source: scanSettings.source.rawValue,
+                    pageCount: acquiredInBatch,
+                    dpi: scanSettings.dpi.rawValue,
+                    colorMode: scanSettings.postColorMode.rawValue
+                ))
+                usageDatabase = usageStore.snapshot()
+            }
         } catch {
             scanProgressMessage = "Scan error: \(error.localizedDescription)"
         }

@@ -32,6 +32,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
+                .linkedFramework("Charts"),
                 .linkedFramework("PDFKit"),
                 .linkedFramework("CoreImage"),
                 .linkedFramework("UniformTypeIdentifiers"),

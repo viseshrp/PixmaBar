@@ -405,3 +405,113 @@ struct RemoteUIClientTests {
         #expect(throws: Never.self) { try req.validate() }
     }
 }
+
+@Suite("Usage Statistics, Persistent History & CUPS Job Analytics")
+struct UsageAnalyticsTests {
+    @Test("UsageHistoryStore persists ink samples, detects cartridge refills, deduplicates jobs, and exports CSV/JSON")
+    func testUsageHistoryStorePersistenceAndRefillDetection() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pixmabar_usage_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let dbURL = tmpDir.appendingPathComponent("usage-history.json")
+
+        let store = UsageHistoryStore(fileURL: dbURL)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // First sample always records
+        let r1 = store.recordInkSample(printerKey: "p1", blackPercent: 80, colorPercent: 50, blackHealth: "SET", colorHealth: "SET", wifiSignalPercent: 92, uptimeSeconds: 1000, bwOnlyMode: false, at: t0)
+        #expect(r1 == true)
+
+        // Identical sample 60s later is throttled
+        let r2 = store.recordInkSample(printerKey: "p1", blackPercent: 80, colorPercent: 50, blackHealth: "SET", colorHealth: "SET", wifiSignalPercent: 92, uptimeSeconds: 1060, bwOnlyMode: false, at: t0.addingTimeInterval(60))
+        #expect(r2 == false)
+
+        // Level drop records immediately even within 120s
+        let r3 = store.recordInkSample(printerKey: "p1", blackPercent: 70, colorPercent: 30, blackHealth: "SET", colorHealth: "SET", wifiSignalPercent: 90, uptimeSeconds: 1120, bwOnlyMode: false, at: t0.addingTimeInterval(120))
+        #expect(r3 == true)
+
+        // Cartridge replacement jump (+70% on color) logs a refill event!
+        let r4 = store.recordInkSample(printerKey: "p1", blackPercent: 65, colorPercent: 100, blackHealth: "SET", colorHealth: "SET", wifiSignalPercent: 95, uptimeSeconds: 90_000, bwOnlyMode: false, at: t0.addingTimeInterval(86_400))
+        #expect(r4 == true)
+
+        // Job deduplication prefers CUPS record over near-simultaneous sparse Printer IPP job
+        let ippJob = UsageJobRecord(id: "ipp:p1:7:1", jobID: 7, printerKey: "p1", name: "Print Job #7", startedAt: t0, completedAt: t0.addingTimeInterval(30), pages: 2, colorCategory: .blackAndWhite, source: .printerIPP)
+        let cupsJob = UsageJobRecord(id: "cups:Canon_MX490_series:7", jobID: 7, printerKey: "p1", name: "Invoice.pdf", appName: "Preview", startedAt: t0, completedAt: t0.addingTimeInterval(40), pages: 2, colorCategory: .blackAndWhite, mediaSize: "Letter", payloadKB: 840, source: .cupsMacOS)
+        let colorJob = UsageJobRecord(id: "cups:Canon_MX490_series:8", jobID: 8, printerKey: "p1", name: "Photo.jpg", appName: "Photos", startedAt: t0.addingTimeInterval(3600), completedAt: t0.addingTimeInterval(3660), pages: 1, colorCategory: .color, mediaSize: "4x6", payloadKB: 2400, source: .cupsMacOS)
+
+        #expect(store.upsertJobs([ippJob]) == true)
+        #expect(store.upsertJobs([cupsJob, colorJob]) == true)
+
+        // Reload from disk to verify atomic persistence
+        let reloaded = UsageHistoryStore(fileURL: dbURL)
+        let db = reloaded.snapshot()
+        #expect(db.inkSamples.count == 3)
+        #expect(db.replacements.count == 1)
+        #expect(db.replacements[0].isColor == true)
+        #expect(db.replacements[0].previousPercent == 30)
+        #expect(db.replacements[0].newPercent == 100)
+        #expect(db.jobs.count == 2)
+        #expect(db.jobs.contains(where: { $0.name == "Invoice.pdf" && $0.source == .cupsMacOS }))
+
+        // Analytics engine computes net ink drops (ignoring refill jumps!) and exact B&W/Color splits
+        let snap = UsageAnalyticsEngine.compute(
+            database: db,
+            range: .days7,
+            colorFilter: .all,
+            liveBlackPercent: 65,
+            liveColorPercent: 100,
+            liveWiFiPercent: 95,
+            now: t0.addingTimeInterval(86_400)
+        )
+        #expect(snap.totalPagesAll == 3)
+        #expect(snap.bwPages == 2)
+        #expect(snap.colorPages == 1)
+        #expect(snap.blackDeltaInRange == 15) // 80->70->65 = 15% net drop
+        #expect(snap.colorDeltaInRange == 20) // 50->30 = 20% drop, refill 30->100 NOT subtracted!
+        #expect(snap.appBreakdown.count == 2)
+
+        let csv = reloaded.exportCSV()
+        #expect(csv.contains("Invoice.pdf"))
+        #expect(csv.contains("Photo.jpg"))
+        let json = try reloaded.exportJSON()
+        #expect(!json.isEmpty)
+    }
+
+    @Test("CUPSBridge IPP completed job parser distinguishes Grayscale (B&W) from Color jobs")
+    func testCUPSCompletedJobParsing() {
+        let g1 = IPPAttributeGroup(tag: IPPGroupTag.jobAttributes.rawValue, attributes: [
+            "job-id": [.integer(11)],
+            "job-state": [.enumValue(9)],
+            "time-at-creation": [.integer(1_795_739_250)],
+            "time-at-completed": [.integer(1_795_739_323)],
+            "job-impressions-completed": [.integer(3)],
+            "job-k-octets": [.integer(1682)],
+            "ColorModel": [.string("Gray")],
+            "media": [.string("Letter")],
+            "com.apple.print.JobInfo.PMApplicationName": [.string("Preview")],
+        ])
+        let g2 = IPPAttributeGroup(tag: IPPGroupTag.jobAttributes.rawValue, attributes: [
+            "job-id": [.integer(12)],
+            "job-state": [.enumValue(9)],
+            "time-at-creation": [.integer(1_795_740_000)],
+            "time-at-completed": [.integer(1_795_740_090)],
+            "job-impressions-completed": [.integer(1)],
+            "job-k-octets": [.integer(2400)],
+            "ColorModel": [.string("RGB")],
+            "media": [.string("4x6")],
+            "job-name": [.string("Poster.png")],
+        ])
+        let fakeResp = IPPResponse(versionMajor: 2, versionMinor: 0, statusCode: 0x0000, requestID: 1, groups: [g1, g2])
+        let parsed = CUPSBridge.parseCUPSCompletedJobs(fakeResp, queueName: "Canon_MX490_series", printerKey: "mx490")
+
+        #expect(parsed.count == 2)
+        let bw = parsed.first(where: { $0.jobID == 11 })
+        let cl = parsed.first(where: { $0.jobID == 12 })
+        #expect(bw?.colorCategory == .blackAndWhite)
+        #expect(bw?.pages == 3)
+        #expect(bw?.durationSeconds == 73)
+        #expect(bw?.appName == "Preview")
+        #expect(cl?.colorCategory == .color)
+        #expect(cl?.name == "Poster.png")
+        #expect(cl?.mediaSize == "4x6")
+    }
+}

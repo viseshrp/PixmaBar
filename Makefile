@@ -9,7 +9,8 @@ build:
 	swift build
 
 test:
-	@if echo "$(DEV_DIR)" | grep -q "CommandLineTools"; then \
+	@set -e; \
+	if echo "$(DEV_DIR)" | grep -q "CommandLineTools"; then \
 		echo "==> Running Swift Testing suite via Command Line Tools..."; \
 		swift build --product PixmaBarPackageTests \
 			-Xswiftc -F -Xswiftc "$(CLT_FRAMEWORKS)" \

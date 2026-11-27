@@ -242,6 +242,14 @@ public struct OverviewView: View {
                         .controlSize(.regular)
 
                         Button {
+                            store.selectedTab = .usage
+                        } label: {
+                            Label("Usage Stats", systemImage: "chart.xyaxis.line")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+
+                        Button {
                             store.selectedTab = .maintenance
                         } label: {
                             Label("Maintenance", systemImage: "wrench.adjustable")

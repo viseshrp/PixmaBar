@@ -10,7 +10,7 @@ public struct StudioWindowView: View {
     }
 
     private var visibleTabs: [StudioTab] {
-        store.showAdvancedFeatures ? StudioTab.allCases : [.overview, .print, .scan, .maintenance]
+        store.showAdvancedFeatures ? StudioTab.allCases : [.overview, .print, .scan, .usage, .maintenance]
     }
 
     public var body: some View {
@@ -26,6 +26,8 @@ public struct StudioWindowView: View {
                     PrintStudioView(store: store)
                 case .scan:
                     ScanStudioView(store: store)
+                case .usage:
+                    UsageStatisticsView(store: store)
                 case .maintenance:
                     MaintenanceAndAdminView(store: store)
                 case .advanced:
