@@ -27,7 +27,8 @@ public enum ScanExportFormat: String, CaseIterable, Identifiable, Sendable {
 /// Since Canon MX490 WSD Scan hardware outputs fixed RGB24 EXIF/JPEG, this processor
 /// performs high-quality Grayscale, Document B&W, exposure/contrast, rotation, and multi-page PDF assembly locally.
 public enum ScanImageProcessor {
-    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    // CIContext is documented by Apple as thread-safe; mark nonisolated(unsafe) for macOS 15 SDK compatibility under Swift 6.
+    private nonisolated(unsafe) static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     public static func renderProcessedCGImage(for page: ScannedPage) -> CGImage? {
         guard var ciImage = CIImage(data: page.rawJPEGData) else { return nil }
