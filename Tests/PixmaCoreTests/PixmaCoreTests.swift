@@ -515,3 +515,104 @@ struct UsageAnalyticsTests {
         #expect(cl?.mediaSize == "4x6")
     }
 }
+
+@Suite("Adaptive Power & Battery-Saver Sync Policy")
+struct AdaptiveSyncPolicyTests {
+    @Test("System sleep pauses all background timers")
+    func testSleepPausesAllTimers() {
+        let sched = AdaptiveSyncPolicy.compute(for: SyncPowerState(
+            onBattery: false,
+            isLowPowerMode: false,
+            isSystemSleeping: true,
+            isUIVisible: true,
+            isActiveJobInFlight: true,
+            isPushSubscribed: true,
+            smartBatterySaverEnabled: true,
+            userPollingIntervalSeconds: 5
+        ))
+        #expect(sched.bjnpHeartbeatSeconds == nil)
+        #expect(sched.fullSyncSeconds == nil)
+        #expect(sched.modeLabel.contains("Sleep"))
+    }
+
+    @Test("Hidden on battery or Low Power Mode aggressively throttles even when user picks 5s")
+    func testBackgroundBatteryThrottling() {
+        let battPush = AdaptiveSyncPolicy.compute(for: SyncPowerState(
+            onBattery: true,
+            isLowPowerMode: false,
+            isSystemSleeping: false,
+            isUIVisible: false,
+            isActiveJobInFlight: false,
+            isPushSubscribed: true,
+            smartBatterySaverEnabled: true,
+            userPollingIntervalSeconds: 5
+        ))
+        #expect(battPush.bjnpHeartbeatSeconds == 60)
+        #expect(battPush.fullSyncSeconds == 180)
+
+        let lowPower = AdaptiveSyncPolicy.compute(for: SyncPowerState(
+            onBattery: true,
+            isLowPowerMode: true,
+            isSystemSleeping: false,
+            isUIVisible: false,
+            isActiveJobInFlight: false,
+            isPushSubscribed: true,
+            smartBatterySaverEnabled: true,
+            userPollingIntervalSeconds: 5
+        ))
+        #expect(lowPower.bjnpHeartbeatSeconds == 120)
+        #expect(lowPower.fullSyncSeconds == 300)
+    }
+
+    @Test("Opening UI on AC or running an active job restores fast live tracking")
+    func testVisibleAndActiveJobFastTracking() {
+        let acVisible = AdaptiveSyncPolicy.compute(for: SyncPowerState(
+            onBattery: false,
+            isLowPowerMode: false,
+            isSystemSleeping: false,
+            isUIVisible: true,
+            isActiveJobInFlight: false,
+            isPushSubscribed: true,
+            smartBatterySaverEnabled: true,
+            userPollingIntervalSeconds: 5
+        ))
+        #expect(acVisible.bjnpHeartbeatSeconds == 3)
+        #expect(acVisible.fullSyncSeconds == 5)
+
+        let activeJobLowPower = AdaptiveSyncPolicy.compute(for: SyncPowerState(
+            onBattery: true,
+            isLowPowerMode: true,
+            isSystemSleeping: false,
+            isUIVisible: false,
+            isActiveJobInFlight: true,
+            isPushSubscribed: true,
+            smartBatterySaverEnabled: true,
+            userPollingIntervalSeconds: 5
+        ))
+        #expect(activeJobLowPower.bjnpHeartbeatSeconds == 4)
+        #expect(activeJobLowPower.fullSyncSeconds == 5)
+    }
+
+    @Test("PrinterTelemetry.hasMeaningfulChange ignores updatedAt & sub-minute uptime jitter")
+    func testTelemetryDiffSuppressesRedundantPublishes() {
+        let bk = InkCartridge(slotCode: "BK", name: "Black", modelPartNumber: "PG-245", levelPercent: 70, hexColors: ["#101010"], health: .ok)
+        let t1 = PrinterTelemetry(
+            updatedAt: Date(timeIntervalSince1970: 1000),
+            operationalState: .idle,
+            uptimeSeconds: 3605,
+            cartridges: [bk]
+        )
+        var t2 = t1
+        t2.updatedAt = Date(timeIntervalSince1970: 1005)
+        t2.uptimeSeconds = 3610 // Still "1h 0m"
+        #expect(t2.hasMeaningfulChange(comparedTo: t1) == false)
+
+        var t3 = t1
+        t3.cartridges = [InkCartridge(slotCode: "BK", name: "Black", modelPartNumber: "PG-245", levelPercent: 69, hexColors: ["#101010"], health: .ok)]
+        #expect(t3.hasMeaningfulChange(comparedTo: t1) == true)
+
+        var t4 = t1
+        t4.operationalState = .processing
+        #expect(t4.hasMeaningfulChange(comparedTo: t1) == true)
+    }
+}

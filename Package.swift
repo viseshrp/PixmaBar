@@ -18,6 +18,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("Network"),
                 .linkedFramework("Security"),
+                .linkedFramework("IOKit"),
                 .linkedFramework("PDFKit"),
                 .linkedFramework("CoreImage"),
                 .linkedFramework("CoreGraphics"),

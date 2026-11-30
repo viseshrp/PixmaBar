@@ -127,13 +127,70 @@ public final class PrinterStore {
     public var isRefreshing: Bool = false
     public var lastErrorMessage: String?
     public var localNetworkBlocked: Bool = false
-    public var isPushSubscribed: Bool = false
+    public var isPushSubscribed: Bool = false {
+        didSet {
+            if isPushSubscribed != oldValue {
+                rescheduleSyncLoopsIfNeeded()
+            }
+        }
+    }
     public var pushEventCount: Int = 0
     public var lastPushEvent: WSDPushEvent?
     public var recentPushEvents: [WSDPushEvent] = []
     public var lastLivePulseAt: Date?
     public var cupsQueueInfo: CUPSQueueInfo?
     public var protocolLogs: [ProtocolLogEntry] = []
+
+    // MARK: - Power, Visibility & Adaptive Battery Saver State
+    public var isPopoverVisible: Bool = false {
+        didSet {
+            if isPopoverVisible != oldValue {
+                handleVisibilityOrPowerChange(triggerImmediateRefresh: isPopoverVisible)
+            }
+        }
+    }
+    public var isStudioWindowVisible: Bool = false {
+        didSet {
+            if isStudioWindowVisible != oldValue {
+                updateProtocolLogSubscription()
+                handleVisibilityOrPowerChange(triggerImmediateRefresh: isStudioWindowVisible)
+            }
+        }
+    }
+    public var isOnBattery: Bool = false
+    public var isLowPowerMode: Bool = false
+    public var isSystemSleeping: Bool = false
+    public var smartBatterySaverEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(smartBatterySaverEnabled, forKey: "pixmabar.smartBatterySaver")
+            rescheduleSyncLoopsIfNeeded()
+        }
+    }
+
+    public var isUIVisible: Bool {
+        isStudioWindowVisible || isPopoverVisible
+    }
+
+    public var isActiveJobInFlight: Bool {
+        telemetry.operationalState == .processing
+            || !telemetry.activeJobs.isEmpty
+            || isScanning
+            || isSubmittingPrint
+            || activeMaintenanceAction != nil
+    }
+
+    public var effectiveSyncSchedule: EffectiveSyncSchedule {
+        AdaptiveSyncPolicy.compute(for: SyncPowerState(
+            onBattery: isOnBattery,
+            isLowPowerMode: isLowPowerMode,
+            isSystemSleeping: isSystemSleeping,
+            isUIVisible: isUIVisible,
+            isActiveJobInFlight: isActiveJobInFlight,
+            isPushSubscribed: isPushSubscribed,
+            smartBatterySaverEnabled: smartBatterySaverEnabled,
+            userPollingIntervalSeconds: pollingIntervalSeconds
+        ))
+    }
 
     // MARK: - App Preferences & Advanced Mode Toggle (Hidden by Default!)
     public var showAdvancedFeatures: Bool {
@@ -142,12 +199,13 @@ public final class PrinterStore {
             if !showAdvancedFeatures && selectedTab == .advanced {
                 selectedTab = .overview
             }
+            updateProtocolLogSubscription()
         }
     }
     public var pollingIntervalSeconds: Int {
         didSet {
             UserDefaults.standard.set(pollingIntervalSeconds, forKey: "pixmabar.pollingInterval")
-            restartPollingTimer()
+            rescheduleSyncLoopsIfNeeded()
         }
     }
     public var menuBarStyle: MenuBarDisplayStyle {
@@ -172,10 +230,13 @@ public final class PrinterStore {
     // MARK: - Navigation & Deep-Link Highlighting
     public var selectedTab: StudioTab = .overview {
         didSet {
+            updateProtocolLogSubscription()
             if selectedTab == .maintenance {
                 Task { await self.refreshLiveMaintenancePulse(fullIfMissing: true) }
             } else if selectedTab == .usage {
                 Task { await self.syncCUPSJobHistory() }
+            } else if selectedTab == .advanced && showAdvancedFeatures {
+                Task { await self.refreshAll(includeExtended: true) }
             }
         }
     }
@@ -183,9 +244,25 @@ public final class PrinterStore {
     private var highlightClearTask: Task<Void, Never>?
 
     // MARK: - Usage Statistics & Persistent History
-    public var usageDatabase: UsageHistoryDatabase = UsageHistoryDatabase()
+    public var usageDatabase: UsageHistoryDatabase = UsageHistoryDatabase() {
+        didSet {
+            usageRevision &+= 1
+        }
+    }
     public var isSyncingUsageHistory: Bool = false
     private let usageStore = UsageHistoryStore()
+    @ObservationIgnored private var usageRevision: Int = 0
+    @ObservationIgnored private var analyticsCacheKey: UsageAnalyticsCacheKey?
+    @ObservationIgnored private var analyticsCacheSnapshot: UsageAnalyticsSnapshot?
+
+    private struct UsageAnalyticsCacheKey: Equatable {
+        let usageRevision: Int
+        let range: UsageTimeRange
+        let colorFilter: UsageColorFilter
+        let blackPercent: Int?
+        let colorPercent: Int?
+        let wifiPercent: Int?
+    }
 
     // MARK: - Print Studio State
     public var printSource: PrintDocumentSource?
@@ -197,7 +274,9 @@ public final class PrinterStore {
     public var isPreflightingPrint: Bool = false
     public var preflightResult: PrintPreflightResult?
     public var showPrintConfirmSheet: Bool = false
-    public var isSubmittingPrint: Bool = false
+    public var isSubmittingPrint: Bool = false {
+        didSet { if isSubmittingPrint != oldValue { rescheduleSyncLoopsIfNeeded() } }
+    }
     public var printStatusBanner: String?
     public var lastSubmittedJobID: Int?
 
@@ -205,7 +284,9 @@ public final class PrinterStore {
     public var scanSettings: ScanJobSettings = ScanJobSettings()
     public var scannedPages: [ScannedPage] = []
     public var selectedScannedPageID: UUID?
-    public var isScanning: Bool = false
+    public var isScanning: Bool = false {
+        didSet { if isScanning != oldValue { rescheduleSyncLoopsIfNeeded() } }
+    }
     public var activeScanJobID: Int?
     public var scanProgressMessage: String?
     public var scanValidationResult: WSDScanTicketValidation?
@@ -219,7 +300,9 @@ public final class PrinterStore {
     public var isSavingRUI: Bool = false
     public var ruiStatusBanner: String?
     public var pendingMaintenanceAction: RUIMaintenanceAction?
-    public var activeMaintenanceAction: RUIMaintenanceAction?
+    public var activeMaintenanceAction: RUIMaintenanceAction? {
+        didSet { if activeMaintenanceAction != oldValue { rescheduleSyncLoopsIfNeeded() } }
+    }
     private var ruiPassword: String = "canon"
 
     // MARK: - Callbacks
@@ -229,26 +312,40 @@ public final class PrinterStore {
 
     // MARK: - Private Services
     private let discovery = BonjourDiscovery()
+    private let powerMonitor = SystemPowerMonitor()
     private let ipp = IPPClient()
     private let bjnp = BJNPClient()
     private let wsd = WSDClient()
     private let wsdEvents = WSDEventSubscriber()
     private let privet = PrivetClient()
     private let rui = RemoteUIClient()
-    private var pollTask: Task<Void, Never>?
-    private var fastPulseTask: Task<Void, Never>?
-    private var maintenanceLiveTask: Task<Void, Never>?
-    private var maintenancePollTask: Task<Void, Never>?
-    private var pushDebounceTask: Task<Void, Never>?
-    private var subscribedPrinterKey: String?
-    private var isStartingPush: Bool = false
-    private var logSubscriptionID: UUID?
-    private var hasFetchedIconForHost: String?
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var fastPulseTask: Task<Void, Never>?
+    @ObservationIgnored private var maintenanceLiveTask: Task<Void, Never>?
+    @ObservationIgnored private var maintenancePollTask: Task<Void, Never>?
+    @ObservationIgnored private var pushDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var discoveryAutoStopTask: Task<Void, Never>?
+    @ObservationIgnored private var wakeResumeTask: Task<Void, Never>?
+    @ObservationIgnored private var activeSchedule: EffectiveSyncSchedule?
+    @ObservationIgnored private var isRefreshInFlight: Bool = false
+    @ObservationIgnored private var lastRefreshCompletedAt: Date = .distantPast
+    @ObservationIgnored private var consecutiveOfflineCount: Int = 0
+    @ObservationIgnored private var subscribedPrinterKey: String?
+    @ObservationIgnored private var isStartingPush: Bool = false
+    @ObservationIgnored private var logSubscriptionID: UUID?
+    @ObservationIgnored private var hasFetchedIconForHost: String?
 
     public init() {
         self.showAdvancedFeatures = UserDefaults.standard.bool(forKey: "pixmabar.showAdvanced")
-        let savedInterval = UserDefaults.standard.integer(forKey: "pixmabar.pollingInterval")
-        self.pollingIntervalSeconds = savedInterval == 0 ? 10 : savedInterval
+        if UserDefaults.standard.object(forKey: "pixmabar.pollingInterval") != nil {
+            self.pollingIntervalSeconds = UserDefaults.standard.integer(forKey: "pixmabar.pollingInterval")
+        } else {
+            self.pollingIntervalSeconds = 10
+        }
+        self.smartBatterySaverEnabled = UserDefaults.standard.object(forKey: "pixmabar.smartBatterySaver") as? Bool ?? true
+        let initialPower = SystemPowerMonitor.currentReading()
+        self.isOnBattery = initialPower.onBattery
+        self.isLowPowerMode = initialPower.isLowPowerMode
         self.manualHostInput = UserDefaults.standard.string(forKey: "pixmabar.manualHost") ?? ""
         let styleRaw = UserDefaults.standard.string(forKey: "pixmabar.menuBarStyle") ?? MenuBarDisplayStyle.barsOnly.rawValue
         self.menuBarStyle = MenuBarDisplayStyle(rawValue: styleRaw) ?? .barsOnly
@@ -256,11 +353,63 @@ public final class PrinterStore {
         self.usageDatabase = usageStore.snapshot()
 
         applyBlackAndWhiteConstraints()
-        startLogSubscription()
-        restartPollingTimer()
-        startFastLiveHeartbeat()
+        startPowerMonitoring()
+        rescheduleSyncLoopsIfNeeded()
         refreshCUPSColorState(applyIfBWOnly: blackAndWhiteOnlyMode)
         Task { await self.syncCUPSJobHistory() }
+    }
+
+    // MARK: - Power, Visibility & Sleep Lifecycle
+
+    private func startPowerMonitoring() {
+        powerMonitor.start { [weak self] reading in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let changed = (self.isOnBattery != reading.onBattery || self.isLowPowerMode != reading.isLowPowerMode)
+                if changed {
+                    self.isOnBattery = reading.onBattery
+                    self.isLowPowerMode = reading.isLowPowerMode
+                    self.rescheduleSyncLoopsIfNeeded()
+                }
+            }
+        }
+    }
+
+    public func setSystemSleeping(_ sleeping: Bool) {
+        guard isSystemSleeping != sleeping else { return }
+        isSystemSleeping = sleeping
+        wakeResumeTask?.cancel()
+        if sleeping {
+            pollTask?.cancel()
+            fastPulseTask?.cancel()
+            maintenanceLiveTask?.cancel()
+            pushDebounceTask?.cancel()
+            discoveryAutoStopTask?.cancel()
+            discovery.stop()
+            activeSchedule = effectiveSyncSchedule
+        } else {
+            rescheduleSyncLoopsIfNeeded()
+            wakeResumeTask = Task { [weak self] in
+                // Give Wi-Fi 1.5s to reassociate after Mac wake before probing printer
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled, let self, !self.isSystemSleeping else { return }
+                if let p = self.selectedPrinter, p.hasValidNetworkAddress {
+                    self.subscribedPrinterKey = nil
+                    self.ensurePushSubscribed(for: p)
+                }
+                await self.refreshAll(includeExtended: false)
+            }
+        }
+    }
+
+    private func handleVisibilityOrPowerChange(triggerImmediateRefresh: Bool) {
+        rescheduleSyncLoopsIfNeeded()
+        guard triggerImmediateRefresh, !isSystemSleeping else { return }
+        if Date().timeIntervalSince(lastRefreshCompletedAt) > 2.5 {
+            Task { [weak self] in
+                await self?.refreshAll(includeExtended: false)
+            }
+        }
     }
 
     // MARK: - Usage Statistics Recording & Analytics
@@ -275,14 +424,34 @@ public final class PrinterStore {
         range: UsageTimeRange,
         colorFilter: UsageColorFilter
     ) -> UsageAnalyticsSnapshot {
-        UsageAnalyticsEngine.compute(
-            database: usageDatabase,
+        // Touch usageDatabase so SwiftUI Observation tracks database mutations cleanly
+        let db = usageDatabase
+        let liveBlack = telemetry.blackCartridge?.levelPercent
+        let liveColor = telemetry.colorCartridge?.levelPercent
+        let liveWiFi = ruiSnapshot?.lan.signalStrength
+
+        let key = UsageAnalyticsCacheKey(
+            usageRevision: usageRevision,
             range: range,
             colorFilter: colorFilter,
-            liveBlackPercent: telemetry.blackCartridge?.levelPercent,
-            liveColorPercent: telemetry.colorCartridge?.levelPercent,
-            liveWiFiPercent: ruiSnapshot?.lan.signalStrength
+            blackPercent: liveBlack,
+            colorPercent: liveColor,
+            wifiPercent: liveWiFi
         )
+        if let cached = analyticsCacheSnapshot, analyticsCacheKey == key {
+            return cached
+        }
+        let computed = UsageAnalyticsEngine.compute(
+            database: db,
+            range: range,
+            colorFilter: colorFilter,
+            liveBlackPercent: liveBlack,
+            liveColorPercent: liveColor,
+            liveWiFiPercent: liveWiFi
+        )
+        analyticsCacheKey = key
+        analyticsCacheSnapshot = computed
+        return computed
     }
 
     public func recordCurrentTelemetrySample(force: Bool = false) {
@@ -469,14 +638,31 @@ public final class PrinterStore {
         return false
     }
 
-    private func startLogSubscription() {
-        Task {
-            let id = await ProtocolLogStore.shared.subscribe { [weak self] entries in
-                Task { @MainActor in
-                    self?.protocolLogs = entries
+    /// Only mirrors `ProtocolLogStore` onto `@MainActor` while the Protocol Inspector tab is actively visible.
+    /// When closed, network calls remain zero-cost on the main thread with zero `@Observable` invalidations.
+    private func updateProtocolLogSubscription() {
+        let shouldObserve = isStudioWindowVisible && showAdvancedFeatures && selectedTab == .advanced
+        if shouldObserve {
+            guard logSubscriptionID == nil else { return }
+            Task { [weak self] in
+                let id = await ProtocolLogStore.shared.subscribe { [weak self] entries in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.logSubscriptionID != nil else { return }
+                        self.protocolLogs = entries
+                    }
+                }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    if self.isStudioWindowVisible && self.showAdvancedFeatures && self.selectedTab == .advanced {
+                        self.logSubscriptionID = id
+                    } else {
+                        Task { await ProtocolLogStore.shared.unsubscribe(id) }
+                    }
                 }
             }
-            self.logSubscriptionID = id
+        } else if let existingID = logSubscriptionID {
+            logSubscriptionID = nil
+            Task { await ProtocolLogStore.shared.unsubscribe(existingID) }
         }
     }
 
@@ -538,6 +724,10 @@ public final class PrinterStore {
             }
         )
 
+        // Automatically stop the 6 continuous Bonjour NWBrowsers after an 8s discovery settle window
+        // once a reachable printer is found, avoiding constant mDNS wakeups in background idle.
+        scheduleDiscoveryAutoStop(afterSeconds: 8.0)
+
         // Seed immediately from manual host override, persisted last printer, or ARP Canon OUI fallback
         if !manualHostInput.trimmingCharacters(in: .whitespaces).isEmpty {
             connectManualHost(manualHostInput)
@@ -561,6 +751,19 @@ public final class PrinterStore {
         }
     }
 
+    /// Stops continuous Bonjour `NWBrowser` listeners once a valid printer is resolved so mDNS traffic
+    /// from unrelated LAN devices doesn't wake PixmaBar while idle.
+    private func scheduleDiscoveryAutoStop(afterSeconds seconds: Double) {
+        discoveryAutoStopTask?.cancel()
+        discoveryAutoStopTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            if let p = self.selectedPrinter, p.hasValidNetworkAddress, !self.localNetworkBlocked {
+                self.discovery.stop()
+            }
+        }
+    }
+
     public func rescanNetwork() async {
         lastErrorMessage = nil
         localNetworkBlocked = false
@@ -571,7 +774,7 @@ public final class PrinterStore {
                 selectedPrinter = found.first
             }
         }
-        await refreshAll(includeExtended: true)
+        await refreshAll(includeExtended: true, userInitiated: true)
     }
 
     public func connectManualHost(_ rawHost: String) {
@@ -591,29 +794,49 @@ public final class PrinterStore {
         Task { await refreshAll(includeExtended: true) }
     }
 
+    /// Reconciles both background/foreground sync tasks against `AdaptiveSyncPolicy`.
+    /// Only restarts timers when the computed schedule actually changes.
+    public func rescheduleSyncLoopsIfNeeded() {
+        let next = effectiveSyncSchedule
+        guard next != activeSchedule else { return }
+        activeSchedule = next
+        restartPollingTimer(intervalSeconds: next.fullSyncSeconds)
+        startFastLiveHeartbeat(intervalSeconds: next.bjnpHeartbeatSeconds)
+    }
+
     public func restartPollingTimer() {
+        activeSchedule = nil
+        rescheduleSyncLoopsIfNeeded()
+    }
+
+    private func restartPollingTimer(intervalSeconds: Int?) {
         pollTask?.cancel()
-        guard pollingIntervalSeconds > 0 else { return }
-        let interval = UInt64(pollingIntervalSeconds) * 1_000_000_000
+        pollTask = nil
+        guard let seconds = intervalSeconds, seconds > 0 else { return }
+        let interval = UInt64(seconds) * 1_000_000_000
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: interval)
                 guard !Task.isCancelled else { break }
-                await self?.refreshAll(includeExtended: false)
+                await self?.refreshAll(includeExtended: false, userInitiated: false)
             }
         }
     }
 
-    /// Layer 2: Ultra-fast ~77ms stateless UDP BJNP heartbeat (every 2.5s) + live Maintenance tab pulse (every 6s).
-    /// Keeps ink, cover, warning codes, operational state, menu bar icon, and Maintenance status live in real time.
-    private func startFastLiveHeartbeat() {
+    /// Layer 2: Lightweight stateless UDP BJNP heartbeat paced adaptively by visibility, battery, and Low Power Mode.
+    /// Only mutates `@Observable` telemetry or redraws the menu bar when hardware state actually changes.
+    private func startFastLiveHeartbeat(intervalSeconds: Int?) {
         fastPulseTask?.cancel()
+        fastPulseTask = nil
+        guard let seconds = intervalSeconds, seconds > 0 else { return }
+        let interval = UInt64(seconds) * 1_000_000_000
         fastPulseTask = Task { [weak self] in
             var tick = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                try? await Task.sleep(nanoseconds: interval)
                 guard !Task.isCancelled, let self else { break }
-                guard let printer = self.selectedPrinter,
+                guard !self.isSystemSleeping,
+                      let printer = self.selectedPrinter,
                       printer.hasValidNetworkAddress,
                       !self.localNetworkBlocked,
                       !self.isScanning,
@@ -631,7 +854,6 @@ public final class PrinterStore {
 
                     var updatedTel = self.telemetry
                     updatedTel.bjnpStatus = snap
-                    updatedTel.updatedAt = Date()
                     if !snap.cartridges.isEmpty {
                         var enriched: [InkCartridge] = []
                         for bCart in snap.cartridges {
@@ -650,17 +872,27 @@ public final class PrinterStore {
                     } else if lowerSt.contains("print") || lowerSt.contains("busy") || lowerSt == "notready" {
                         updatedTel.operationalState = .processing
                     }
-                    self.telemetry = updatedTel
-                    self.lastLivePulseAt = Date()
-                    self.onMenuBarNeedsRedraw?()
+
+                    let wasActiveJob = self.isActiveJobInFlight
+                    if updatedTel.hasMeaningfulChange(comparedTo: self.telemetry) {
+                        updatedTel.updatedAt = Date()
+                        self.telemetry = updatedTel
+                        self.onMenuBarNeedsRedraw?()
+                    }
+                    if self.isUIVisible || stateChanged {
+                        self.lastLivePulseAt = Date()
+                    }
+                    if wasActiveJob != self.isActiveJobInFlight {
+                        self.rescheduleSyncLoopsIfNeeded()
+                    }
 
                     if stateChanged {
-                        await self.refreshAll(includeExtended: false)
+                        await self.refreshAll(includeExtended: false, userInitiated: false)
                     }
                 }
 
-                // While viewing Maintenance tab, pulse prninfo_data + LAN Wi-Fi stats every ~7.5s
-                if self.selectedTab == .maintenance && (tick % 3 == 0) && !self.isSavingRUI && !self.isLoadingRUI {
+                // Only pulse Remote UI HTTPS when Studio window is ACTUALLY VISIBLE on Maintenance tab!
+                if self.isStudioWindowVisible && self.selectedTab == .maintenance && (tick % 3 == 0) && !self.isSavingRUI && !self.isLoadingRUI {
                     await self.refreshLiveMaintenancePulse(fullIfMissing: false)
                 }
             }
@@ -732,6 +964,14 @@ public final class PrinterStore {
         fastPulseTask?.cancel()
         maintenanceLiveTask?.cancel()
         pushDebounceTask?.cancel()
+        discoveryAutoStopTask?.cancel()
+        wakeResumeTask?.cancel()
+        discovery.stop()
+        powerMonitor.stop()
+        if let id = logSubscriptionID {
+            logSubscriptionID = nil
+            Task { await ProtocolLogStore.shared.unsubscribe(id) }
+        }
         let sub = wsdEvents
         Task.detached {
             await sub.stop()
@@ -740,23 +980,37 @@ public final class PrinterStore {
 
     // MARK: - Full Non-Destructive Telemetry Refresh
 
-    public func refreshAll(includeExtended: Bool = false) async {
+    public func refreshAll(includeExtended: Bool = false, userInitiated: Bool = false) async {
+        guard !isSystemSleeping else { return }
+        if isRefreshInFlight && !userInitiated && !includeExtended {
+            return
+        }
+
         guard var printer = selectedPrinter, printer.hasValidNetworkAddress else {
             // Fallback discovery check (Bonjour + ARP Canon OUI)
             let found = await BonjourDiscovery.discoverOnce(timeoutSeconds: 2.0)
             if let first = found.first {
                 discoveredPrinters = found
                 selectedPrinter = first
-                await refreshAll(includeExtended: true)
+                await refreshAll(includeExtended: true, userInitiated: userInitiated)
             }
             return
         }
 
-        isRefreshing = true
-        lastErrorMessage = nil
+        isRefreshInFlight = true
+        let shouldShowRefreshingUI = userInitiated || isUIVisible
+        if shouldShowRefreshingUI && !isRefreshing {
+            isRefreshing = true
+        }
+        if userInitiated {
+            lastErrorMessage = nil
+        }
         defer {
-            isRefreshing = false
-            onMenuBarNeedsRedraw?()
+            isRefreshInFlight = false
+            lastRefreshCompletedAt = Date()
+            if isRefreshing {
+                isRefreshing = false
+            }
         }
 
         // Resolve WSD endpoints once if missing
@@ -767,6 +1021,7 @@ public final class PrinterStore {
                 printer.wsdScanURL = resolved.scanServiceURL
                 printer.wsdFaxURL = resolved.faxServiceURL
                 selectedPrinter = printer
+                saveLastKnownPrinter(printer)
             }
         }
 
@@ -780,10 +1035,15 @@ public final class PrinterStore {
             ippResp = nil
         }
 
+        let shouldQueryScanner = includeExtended
+            || userInitiated
+            || isPopoverVisible
+            || (isStudioWindowVisible && (selectedTab == .scan || selectedTab == .overview || selectedTab == .advanced))
+
         async let activeJobsTask = try? ipp.getJobs(printer: printer, whichJobs: "not-completed", useTLS: printSettings.useIPPS)
         async let completedJobsTask = try? ipp.getJobs(printer: printer, whichJobs: "completed", useTLS: printSettings.useIPPS)
         async let bjnpTask = try? bjnp.getStatus(host: printer.preferredAddress, port: UInt16(printer.bjnpPrintPort))
-        async let scanCapsTask = try? wsd.getScannerElements(printer: printer)
+        async let scanCapsTask: ScannerCapabilities? = shouldQueryScanner ? (try? await wsd.getScannerElements(printer: printer)) : nil
 
         let bjnpSnap = await bjnpTask
         let activeJobs = await activeJobsTask ?? []
@@ -793,6 +1053,7 @@ public final class PrinterStore {
         var merged = ippResp.map { ipp.parsePrinterSnapshot(from: $0) } ?? telemetry
         if ippResp == nil && bjnpSnap == nil {
             merged.operationalState = .offline
+            consecutiveOfflineCount += 1
             if let ippError, BonjourDiscovery.isLocalNetworkBlockedError(ippError) {
                 localNetworkBlocked = true
                 lastErrorMessage = "macOS blocked PixmaBar from reaching \(printer.preferredAddress). Turn on PixmaBar in System Settings → Privacy & Security → Local Network, then click Retry."
@@ -801,8 +1062,9 @@ public final class PrinterStore {
                 lastErrorMessage = "Could not reach \(printer.preferredAddress) (\(errDetail))."
             }
         } else {
-            localNetworkBlocked = false
-            saveLastKnownPrinter(printer)
+            consecutiveOfflineCount = 0
+            if localNetworkBlocked { localNetworkBlocked = false }
+            if lastErrorMessage != nil { lastErrorMessage = nil }
         }
 
         merged.activeJobs = activeJobs
@@ -828,11 +1090,14 @@ public final class PrinterStore {
 
         let isReachable = (ippResp != nil || bjnpSnap != nil)
 
-        // Extended Advanced Inspector telemetry (fetched on first connect or when Advanced tab open)
-        if isReachable && (includeExtended || showAdvancedFeatures) {
+        // Heavy Extended Inspector probes + CUPS subprocesses ONLY run on explicit Deep Refresh,
+        // initial connect, or while the Protocol Inspector tab is visibly open (never on background ticks!).
+        let shouldFetchExtended = includeExtended || (isStudioWindowVisible && showAdvancedFeatures && selectedTab == .advanced)
+        if isReachable && shouldFetchExtended {
             async let pdcTask = try? wsd.getPrintDeviceCapabilitiesXML(printer: printer)
             async let faxTask = try? wsd.getFaxStatus(printer: printer)
             async let privetTask = try? privet.fetchInfo(printer: printer)
+            async let cupsTask = Task.detached(priority: .utility) { CUPSBridge.inspectCanonQueue() }.value
 
             if let pdc = await pdcTask { merged.wsdPrintCapabilitiesXML = pdc }
             if let fax = await faxTask { merged.wsdFaxState = fax }
@@ -842,13 +1107,30 @@ public final class PrinterStore {
                     merged.privetCapabilitiesJSON = try? await privet.fetchCapabilitiesJSON(printer: printer, token: pInfo.xPrivetToken)
                 }
             }
-            cupsQueueInfo = CUPSBridge.inspectCanonQueue()
+            if let queue = await cupsTask {
+                cupsQueueInfo = queue
+            }
         }
 
-        telemetry = merged
-        lastLivePulseAt = Date()
+        let wasActiveJob = isActiveJobInFlight
+        let telemetryChanged = telemetry.operationalState == .unknown || merged.hasMeaningfulChange(comparedTo: telemetry)
+        if telemetryChanged {
+            merged.updatedAt = Date()
+            telemetry = merged
+            onMenuBarNeedsRedraw?()
+        }
+        if isUIVisible || telemetryChanged {
+            lastLivePulseAt = Date()
+        }
+        if wasActiveJob != isActiveJobInFlight {
+            rescheduleSyncLoopsIfNeeded()
+        }
 
         guard isReachable else { return }
+
+        // Once confirmed reachable, stop the 6 background Bonjour browsers cleanly
+        discoveryAutoStopTask?.cancel()
+        discovery.stop()
 
         // Persist real-time ink level changes + printer completed jobs into Usage History
         recordCurrentTelemetrySample(force: usageDatabase.inkSamples.isEmpty)
@@ -869,8 +1151,12 @@ public final class PrinterStore {
             }
         }
 
-        // Keep Remote UI status ALWAYS live (full snapshot on first connect/extended; fast prninfo_data pulse every cycle!)
-        if !isSavingRUI {
+        // Only open Remote UI HTTPS TLS connections on first connect/extended refresh,
+        // while Maintenance is visibly open, or when hardware state meaningfully changed.
+        let shouldSyncRUI = includeExtended
+            || (ruiSnapshot == nil && (isUIVisible || userInitiated))
+            || (isStudioWindowVisible && selectedTab == .maintenance)
+        if !isSavingRUI && shouldSyncRUI {
             if ruiPassword.isEmpty {
                 ruiPassword = KeychainStore.loadPassword(account: ruiKeychainAccount(for: printer)) ?? "canon"
             }

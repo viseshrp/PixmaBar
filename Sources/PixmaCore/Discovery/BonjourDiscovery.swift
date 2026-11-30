@@ -35,6 +35,7 @@ public final class BonjourDiscovery: @unchecked Sendable {
         self.onChange = onChange
         self.onPolicyDenied = onPolicyDenied
 
+        var created: [NWBrowser] = []
         for svcType in serviceTypes {
             let params = NWParameters()
             params.includePeerToPeer = false
@@ -67,13 +68,23 @@ public final class BonjourDiscovery: @unchecked Sendable {
                 self?.handleResults(results, serviceType: svcType)
             }
             browser.start(queue: queue)
-            browsers.append(browser)
+            created.append(browser)
         }
+        lock.lock()
+        browsers = created
+        lock.unlock()
     }
 
     public func stop() {
-        for b in browsers { b.cancel() }
+        lock.lock()
+        let active = browsers
         browsers.removeAll()
+        lock.unlock()
+        for b in active {
+            b.stateUpdateHandler = nil
+            b.browseResultsChangedHandler = nil
+            b.cancel()
+        }
     }
 
     /// One-shot discovery helper (used by CLI and manual Refresh).

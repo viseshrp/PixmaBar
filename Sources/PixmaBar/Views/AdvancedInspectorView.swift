@@ -25,30 +25,9 @@ public struct AdvancedInspectorView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
-                    sectionPicker
-                    Spacer(minLength: 8)
-                    deepRefreshButton
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    sectionPicker
-                        .frame(maxWidth: .infinity)
-                    HStack {
-                        Spacer()
-                        deepRefreshButton
-                    }
-                }
-                HStack(spacing: 10) {
-                    Picker("Inspector Section", selection: $section) {
-                        ForEach(InspectorSection.allCases) { sec in
-                            Text(sec.rawValue).tag(sec)
-                        }
-                    }
-                    .labelsHidden()
-                    Spacer(minLength: 6)
-                    deepRefreshButton
-                }
+            HeaderWrapLayout(horizontalSpacing: 12, verticalSpacing: 8) {
+                sectionPicker
+                deepRefreshButton
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
@@ -68,13 +47,11 @@ public struct AdvancedInspectorView: View {
     }
 
     private var sectionPicker: some View {
-        Picker("Inspector Section", selection: $section) {
-            ForEach(InspectorSection.allCases) { sec in
-                Text(sec.rawValue).tag(sec)
-            }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
+        CompactSegmentedControl(
+            options: InspectorSection.allCases,
+            selection: $section,
+            title: \.rawValue
+        )
     }
 
     private var deepRefreshButton: some View {

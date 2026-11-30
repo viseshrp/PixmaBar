@@ -20,14 +20,32 @@ public struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Picker("Full Sync Interval", selection: $store.pollingIntervalSeconds) {
+                Picker("Active Sync Interval", selection: $store.pollingIntervalSeconds) {
                     Text("Every 5 seconds (Fast)").tag(5)
                     Text("Every 10 seconds").tag(10)
                     Text("Every 15 seconds").tag(15)
                     Text("Every 30 seconds").tag(30)
                     Text("Every 60 seconds").tag(60)
-                    Text("Push + 2.5s Heartbeat Only").tag(0)
+                    Text("Hardware Push + Idle Check Only").tag(0)
                 }
+
+                Toggle("Smart Battery Saver (Throttle when hidden / on battery)", isOn: $store.smartBatterySaverEnabled)
+
+                let sched = store.effectiveSyncSchedule
+                HStack(spacing: 8) {
+                    Text("Current Sync Cadence")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    StatusPill(
+                        title: sched.modeLabel,
+                        color: store.isLowPowerMode ? PixmaTheme.warnAmber : PixmaTheme.okGreen
+                    )
+                }
+                Text(sched.modeSummary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section("Printing Mode") {

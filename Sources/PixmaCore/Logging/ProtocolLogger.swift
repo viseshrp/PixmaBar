@@ -77,6 +77,7 @@ public actor ProtocolLogStore {
         if entries.count > maxEntries {
             entries.removeLast(entries.count - maxEntries)
         }
+        guard !listeners.isEmpty else { return }
         let snapshot = entries
         for cb in listeners.values {
             cb(snapshot)

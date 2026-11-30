@@ -18,6 +18,18 @@ public struct MenuBarPopoverView: View {
     }
 
     public var body: some View {
+        Group {
+            if store.isPopoverVisible {
+                popoverContent
+            } else {
+                // Keep zero @Observable telemetry subscriptions while popover is hidden
+                Color.clear
+                    .frame(width: 384, height: 12)
+            }
+        }
+    }
+
+    private var popoverContent: some View {
         VStack(spacing: 10) {
             headerCard
 
@@ -162,15 +174,21 @@ public struct MenuBarPopoverView: View {
                             .fixedSize(horizontal: true, vertical: false)
                         Spacer(minLength: 4)
                         Button {
-                            Task { await store.refreshAll(includeExtended: false) }
+                            Task { await store.refreshAll(includeExtended: false, userInitiated: true) }
                         } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 11, weight: .medium))
-                                .rotationEffect(.degrees(store.isRefreshing ? 360 : 0))
-                                .animation(store.isRefreshing ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default, value: store.isRefreshing)
+                            if store.isRefreshing {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.75)
+                                    .frame(width: 12, height: 12)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
+                        .disabled(store.isRefreshing)
                         .help("Refresh Printer Telemetry")
                     }
                 }

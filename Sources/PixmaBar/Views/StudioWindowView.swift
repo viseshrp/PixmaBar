@@ -53,9 +53,7 @@ public struct StudioWindowView: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .help(store.isPushSubscribed
-                            ? "WS-Eventing Hardware Push active (\(store.pushEventCount) events) + 2.5s BJNP live stream"
-                            : "Live 2.5s BJNP + IPP + Remote UI telemetry stream")
+                        .help(store.effectiveSyncSchedule.modeSummary)
                         .popover(isPresented: $showLiveStreamPopover, arrowEdge: .bottom) {
                             LiveStreamPopoverView(store: store) {
                                 showLiveStreamPopover = false
@@ -70,7 +68,7 @@ public struct StudioWindowView: View {
                     .help("Toggle Advanced Print, Scan, and Protocol Inspector Features")
 
                     Button {
-                        Task { await store.refreshAll(includeExtended: store.showAdvancedFeatures) }
+                        Task { await store.refreshAll(includeExtended: store.showAdvancedFeatures && store.selectedTab == .advanced, userInitiated: true) }
                     } label: {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }

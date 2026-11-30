@@ -404,6 +404,145 @@ public struct AdaptiveTwoColumnLayout: Layout {
     }
 }
 
+/// Single-pass wrapping header layout: puts leading (title) and trailing (controls) side-by-side
+/// on one row when they fit horizontally, and stacks them vertically without duplicating subviews
+/// (avoiding `ViewThatFits` double-instantiation and AppKit segmented-control layout loops on macOS 26).
+public struct HeaderWrapLayout: Layout {
+    public var horizontalSpacing: CGFloat
+    public var verticalSpacing: CGFloat
+
+    public init(horizontalSpacing: CGFloat = 12, verticalSpacing: CGFloat = 10) {
+        self.horizontalSpacing = horizontalSpacing
+        self.verticalSpacing = verticalSpacing
+    }
+
+    public func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let maxWidth = proposal.width ?? .infinity
+        if subviews.count == 1 {
+            let s = subviews[0].sizeThatFits(ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil))
+            return CGSize(width: maxWidth.isFinite ? maxWidth : s.width, height: s.height)
+        }
+
+        let leadingNatural = subviews[0].sizeThatFits(.unspecified)
+        let trailingNatural = subviews[1].sizeThatFits(.unspecified)
+
+        if !maxWidth.isFinite || leadingNatural.width + horizontalSpacing + trailingNatural.width <= maxWidth {
+            let height = max(leadingNatural.height, trailingNatural.height)
+            let width = maxWidth.isFinite ? maxWidth : (leadingNatural.width + horizontalSpacing + trailingNatural.width)
+            return CGSize(width: width, height: height)
+        } else {
+            let leadingFit = subviews[0].sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            let trailingFit = subviews[1].sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            return CGSize(width: maxWidth, height: leadingFit.height + verticalSpacing + trailingFit.height)
+        }
+    }
+
+    public func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        if subviews.count == 1 {
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+            )
+            return
+        }
+
+        let leadingNatural = subviews[0].sizeThatFits(.unspecified)
+        let trailingNatural = subviews[1].sizeThatFits(.unspecified)
+
+        if leadingNatural.width + horizontalSpacing + trailingNatural.width <= bounds.width {
+            let rowH = max(leadingNatural.height, trailingNatural.height)
+            let leadY = bounds.minY + (rowH - leadingNatural.height) / 2.0
+            let trailY = bounds.minY + (rowH - trailingNatural.height) / 2.0
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: leadY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: leadingNatural.width, height: leadingNatural.height)
+            )
+            subviews[1].place(
+                at: CGPoint(x: bounds.maxX - trailingNatural.width, y: trailY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: trailingNatural.width, height: trailingNatural.height)
+            )
+        } else {
+            let leadingFit = subviews[0].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            let trailingFit = subviews[1].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: leadingFit.height)
+            )
+            subviews[1].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + leadingFit.height + verticalSpacing),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: trailingFit.height)
+            )
+        }
+    }
+}
+
+/// Pure-SwiftUI segmented control safe to place inside `FlowLayout` and responsive wrapping headers.
+/// Eliminates AppKit `NSSegmentedControl` / `SystemSegmentedControl._overrideSizeThatFits` recursive
+/// ViewGraph invalidation loops observed on macOS 26.
+public struct CompactSegmentedControl<Option: Identifiable & Hashable>: View {
+    public let options: [Option]
+    @Binding public var selection: Option
+    public let title: (Option) -> String
+
+    public init(
+        options: [Option],
+        selection: Binding<Option>,
+        title: @escaping (Option) -> String
+    ) {
+        self.options = options
+        self._selection = selection
+        self.title = title
+    }
+
+    public var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options) { option in
+                let isSelected = (option == selection)
+                Button {
+                    if selection != option {
+                        selection = option
+                    }
+                } label: {
+                    Text(title(option))
+                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? .primary : .secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background {
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color(nsColor: .controlBackgroundColor))
+                                    .shadow(color: Color.black.opacity(0.08), radius: 1, y: 0.5)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
+        .fixedSize(horizontal: true, vertical: true)
+    }
+}
+
 /// Stacked label + full-width macOS control so `Picker` pop-up buttons and segmented controls
 /// never push card widths past narrow sidebars or split panes.
 public struct LabeledControl<Content: View>: View {

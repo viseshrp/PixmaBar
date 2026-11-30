@@ -14,12 +14,25 @@ struct PixmaBarEntryPoint {
 
 /// AppKit status-item + popover + Studio window lifecycle controller (modeled on `steipete/CodexBar`).
 @MainActor
-final class PixmaBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class PixmaBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
+    private struct MenuBarRenderKey: Equatable {
+        let state: PrinterOperationalState
+        let isPrinting: Bool
+        let colorLevel: Int
+        let blackLevel: Int
+        let hasWarning: Bool
+        let style: MenuBarDisplayStyle
+        let bwOnly: Bool
+    }
+
     private var store: PrinterStore!
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var studioWindow: NSWindow?
     private var settingsWindow: NSWindow?
+    private var lastStudioFrame: NSRect?
+    private var lastMenuBarKey: MenuBarRenderKey?
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         store = PrinterStore()
@@ -35,6 +48,7 @@ final class PixmaBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
         setupMainMenu()
         setupStatusItem()
+        setupSleepWakeObservers()
         redrawMenuBarIcon()
 
         // Open and activate the Studio Window as a regular foreground app FIRST so macOS
@@ -53,6 +67,10 @@ final class PixmaBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        for obs in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
         store?.stopLiveStreams()
     }
 
@@ -61,6 +79,28 @@ final class PixmaBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             openStudioWindow(selecting: nil)
         }
         return true
+    }
+
+    private func setupSleepWakeObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(nc.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.store?.setSystemSleeping(true)
+            }
+        })
+        workspaceObservers.append(nc.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.store?.setSystemSleeping(false)
+            }
+        })
     }
 
     // MARK: - Menu Bar Status Item & Popover
@@ -80,12 +120,25 @@ final class PixmaBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let pop = NSPopover()
         pop.behavior = .transient
         pop.animates = true
+        pop.delegate = self
         pop.contentViewController = hosting
         popover = pop
     }
 
     private func redrawMenuBarIcon() {
         guard let button = statusItem?.button else { return }
+        let key = MenuBarRenderKey(
+            state: store.telemetry.operationalState,
+            isPrinting: store.telemetry.operationalState == .processing || !store.telemetry.activeJobs.isEmpty,
+            colorLevel: store.telemetry.colorCartridge?.levelPercent ?? -1,
+            blackLevel: store.telemetry.blackCartridge?.levelPercent ?? -1,
+            hasWarning: store.hasEffectiveAttentionWarning,
+            style: store.menuBarStyle,
+            bwOnly: store.blackAndWhiteOnlyMode
+        )
+        guard key != lastMenuBarKey else { return }
+        lastMenuBarKey = key
+
         button.image = MenuBarIconRenderer.render(
             telemetry: store.telemetry,
             style: store.menuBarStyle,
@@ -100,11 +153,15 @@ final class PixmaBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            store.isPopoverVisible = true
             popover.contentViewController?.view.layoutSubtreeIfNeeded()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
-            Task { await store.refreshAll(includeExtended: false) }
         }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        store.isPopoverVisible = false
     }
 
     // MARK: - Studio & Settings Windows
@@ -123,6 +180,7 @@ final class PixmaBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         if let win = studioWindow {
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+            store.isStudioWindowVisible = true
             return
         }
 
@@ -132,16 +190,21 @@ final class PixmaBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         win.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         win.toolbarStyle = .unified
 
-        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let initialWidth = min(1080, max(760, visible.width - 80))
-        let initialHeight = min(720, max(540, visible.height - 80))
-        win.setContentSize(NSSize(width: initialWidth, height: initialHeight))
+        if let saved = lastStudioFrame {
+            win.setFrame(saved, display: false)
+        } else {
+            let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+            let initialWidth = min(1080, max(760, visible.width - 80))
+            let initialHeight = min(720, max(540, visible.height - 80))
+            win.setContentSize(NSSize(width: initialWidth, height: initialHeight))
+            win.center()
+        }
         win.minSize = NSSize(width: 720, height: 520)
-        win.center()
         win.delegate = self
         win.isReleasedWhenClosed = false
         studioWindow = win
 
+        store.isStudioWindowVisible = true
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -158,9 +221,10 @@ final class PixmaBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let win = NSWindow(contentViewController: hosting)
         win.title = "PixmaBar Settings"
         win.styleMask = [.titled, .closable, .resizable]
-        win.setContentSize(NSSize(width: 520, height: 460))
-        win.minSize = NSSize(width: 460, height: 380)
+        win.setContentSize(NSSize(width: 520, height: 520))
+        win.minSize = NSSize(width: 460, height: 420)
         win.center()
+        win.delegate = self
         win.isReleasedWhenClosed = false
         settingsWindow = win
 
@@ -168,14 +232,45 @@ final class PixmaBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func windowWillClose(_ notification: Notification) {
+    func windowDidMiniaturize(_ notification: Notification) {
         if (notification.object as? NSWindow) == studioWindow {
-            // Return cleanly to menu-bar-only accessory mode when Studio window is closed
+            store.isStudioWindowVisible = false
+        }
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        if (notification.object as? NSWindow) == studioWindow {
+            store.isStudioWindowVisible = true
+        }
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow, win == studioWindow else { return }
+        let visibleNow = win.isVisible && !win.isMiniaturized && win.occlusionState.contains(.visible)
+        if store.isStudioWindowVisible != visibleNow {
+            store.isStudioWindowVisible = visibleNow
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow else { return }
+        if win == studioWindow {
+            lastStudioFrame = win.frame
+            store.isStudioWindowVisible = false
+            // Tear down Studio hosting hierarchy so Swift Charts / ViewGraph memory is immediately reclaimed
+            win.delegate = nil
+            win.contentViewController = nil
+            studioWindow = nil
+
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 if self?.studioWindow?.isVisible != true && self?.settingsWindow?.isVisible != true {
                     NSApp.setActivationPolicy(.accessory)
                 }
             }
+        } else if win == settingsWindow {
+            win.delegate = nil
+            win.contentViewController = nil
+            settingsWindow = nil
         }
     }
 

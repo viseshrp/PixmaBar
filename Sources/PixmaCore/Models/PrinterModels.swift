@@ -471,6 +471,30 @@ public struct PrinterTelemetry: Sendable, Codable, Hashable {
         if hours > 0 { return "\(hours)h \(mins)m" }
         return "\(mins)m"
     }
+
+    /// Returns `true` only when a user-visible or semantically meaningful telemetry field changed,
+    /// ignoring `updatedAt` timestamps and sub-minute `uptimeSeconds` drift so idle polls don't
+    /// trigger redundant SwiftUI `@Observable` view invalidations or menu bar redraws.
+    public func hasMeaningfulChange(comparedTo other: PrinterTelemetry) -> Bool {
+        if operationalState != other.operationalState { return true }
+        if stateReasons != other.stateReasons { return true }
+        if isAcceptingJobs != other.isAcceptingJobs { return true }
+        if queuedJobCount != other.queuedJobCount { return true }
+        if firmwareVersion != other.firmwareVersion { return true }
+        if deviceID != other.deviceID { return true }
+        if cartridges != other.cartridges { return true }
+        if activeJobs != other.activeJobs { return true }
+        if completedJobs != other.completedJobs { return true }
+        if bjnpStatus != other.bjnpStatus { return true }
+        if scannerCapabilities != other.scannerCapabilities { return true }
+        if wsdFaxState != other.wsdFaxState { return true }
+        if wsdPrintCapabilitiesXML != other.wsdPrintCapabilitiesXML { return true }
+        if privetInfoJSON != other.privetInfoJSON { return true }
+        if privetCapabilitiesJSON != other.privetCapabilitiesJSON { return true }
+        if formattedUptime != other.formattedUptime { return true }
+        if rawIPPAttributes.count != other.rawIPPAttributes.count { return true }
+        return false
+    }
 }
 
 // MARK: - Print Settings & Media Catalog (Verified Against MX490 media-col-database + PPD)

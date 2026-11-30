@@ -119,17 +119,10 @@ public struct UsageStatisticsView: View {
     // MARK: - Header & Controls
 
     private func headerBar(_ s: UsageAnalyticsSnapshot) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: 12) {
-                headerTitle(s)
-                Spacer(minLength: 8)
+        HeaderWrapLayout(horizontalSpacing: 12, verticalSpacing: 10) {
+            headerTitle(s)
+            FlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                 headerControls
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                headerTitle(s)
-                FlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
-                    headerControls
-                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -155,23 +148,17 @@ public struct UsageStatisticsView: View {
 
     @ViewBuilder
     private var headerControls: some View {
-        Picker("Time Range", selection: $range) {
-            ForEach(UsageTimeRange.allCases) { r in
-                Text(r.rawValue).tag(r)
-            }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(width: 196)
+        CompactSegmentedControl(
+            options: UsageTimeRange.allCases,
+            selection: $range,
+            title: \.rawValue
+        )
 
-        Picker("Color Mode Filter", selection: $colorFilter) {
-            ForEach(UsageColorFilter.allCases) { f in
-                Text(f.rawValue).tag(f)
-            }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(width: 210)
+        CompactSegmentedControl(
+            options: UsageColorFilter.allCases,
+            selection: $colorFilter,
+            title: \.rawValue
+        )
 
         Menu {
             Button {
@@ -477,17 +464,10 @@ public struct UsageStatisticsView: View {
     private func inkLevelsOverTimeCard(_ s: UsageAnalyticsSnapshot) -> some View {
         GlassCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        inkChartHeaderTitle(s)
-                        Spacer(minLength: 8)
+                HeaderWrapLayout(horizontalSpacing: 10, verticalSpacing: 8) {
+                    inkChartHeaderTitle(s)
+                    FlowLayout(horizontalSpacing: 12, verticalSpacing: 6) {
                         inkChartLegend(s)
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        inkChartHeaderTitle(s)
-                        FlowLayout(horizontalSpacing: 12, verticalSpacing: 6) {
-                            inkChartLegend(s)
-                        }
                     }
                 }
 
@@ -607,10 +587,15 @@ public struct UsageStatisticsView: View {
                                         let origin = geo[plotFrame].origin
                                         let plotX = loc.x - origin.x
                                         if let date: Date = proxy.value(atX: plotX) {
-                                            hoveredInkSample = nearestInkSample(to: date, in: s.inkSamplesInRange)
+                                            let next = nearestInkSample(to: date, in: s.inkSamplesInRange)
+                                            if next?.id != hoveredInkSample?.id {
+                                                hoveredInkSample = next
+                                            }
                                         }
                                     case .ended:
-                                        hoveredInkSample = nil
+                                        if hoveredInkSample != nil {
+                                            hoveredInkSample = nil
+                                        }
                                     }
                                 }
                         }
@@ -680,16 +665,9 @@ public struct UsageStatisticsView: View {
         let hoveredSummary = hoveredVolumeSummary(s)
         return GlassCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        volumeHeaderTitle
-                        Spacer(minLength: 8)
-                        volumeMetricPicker
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        volumeHeaderTitle
-                        volumeMetricPicker
-                    }
+                HeaderWrapLayout(horizontalSpacing: 10, verticalSpacing: 8) {
+                    volumeHeaderTitle
+                    volumeMetricPicker
                 }
 
                 if s.totalPagesAll == 0 {
@@ -745,10 +723,15 @@ public struct UsageStatisticsView: View {
                                         guard let plotFrame = proxy.plotFrame else { return }
                                         let plotX = loc.x - geo[plotFrame].origin.x
                                         if let date: Date = proxy.value(atX: plotX) {
-                                            hoveredVolumeDate = nearestBucketDate(to: date, in: s.volumeBuckets)
+                                            let next = nearestBucketDate(to: date, in: s.volumeBuckets)
+                                            if next != hoveredVolumeDate {
+                                                hoveredVolumeDate = next
+                                            }
                                         }
                                     case .ended:
-                                        hoveredVolumeDate = nil
+                                        if hoveredVolumeDate != nil {
+                                            hoveredVolumeDate = nil
+                                        }
                                     }
                                 }
                         }
@@ -786,14 +769,11 @@ public struct UsageStatisticsView: View {
     }
 
     private var volumeMetricPicker: some View {
-        Picker("Metric", selection: $volumeMetric) {
-            ForEach(VolumeMetric.allCases) { m in
-                Text(m.rawValue).tag(m)
-            }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(width: 230)
+        CompactSegmentedControl(
+            options: VolumeMetric.allCases,
+            selection: $volumeMetric,
+            title: \.rawValue
+        )
     }
 
     private func metricValue(for pt: VolumeBucketPoint) -> Double {
@@ -1247,18 +1227,10 @@ public struct UsageStatisticsView: View {
         let rows = buildLedgerRows(s)
         return GlassCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        Label("Detailed Usage History (\(rows.count))", systemImage: "list.bullet.rectangle.portrait")
-                            .font(.system(size: 13.5, weight: .semibold))
-                        Spacer(minLength: 8)
-                        ledgerSearchField
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("Detailed Usage History (\(rows.count))", systemImage: "list.bullet.rectangle.portrait")
-                            .font(.system(size: 13.5, weight: .semibold))
-                        ledgerSearchField
-                    }
+                HeaderWrapLayout(horizontalSpacing: 10, verticalSpacing: 8) {
+                    Label("Detailed Usage History (\(rows.count))", systemImage: "list.bullet.rectangle.portrait")
+                        .font(.system(size: 13.5, weight: .semibold))
+                    ledgerSearchField
                 }
 
                 FlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {

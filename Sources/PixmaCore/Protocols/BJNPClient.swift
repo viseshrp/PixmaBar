@@ -20,6 +20,7 @@ public enum BJNPError: Error, LocalizedError, Sendable {
 /// (physical cartridge part numbers like CL-246 / PG-245, exact percentages, warning codes, cover status).
 public struct BJNPClient: Sendable {
     public static let magic = Data("BJNP".utf8)
+    private static let udpQueue = DispatchQueue(label: "com.pixmabar.bjnp.udp", qos: .utility)
     private let logger: ProtocolLogStore
 
     public init(logger: ProtocolLogStore = .shared) {
@@ -235,13 +236,15 @@ public struct BJNPClient: Sendable {
             throw BJNPError.networkFailure("Invalid port \(port)")
         }
         return try await withCheckedThrowingContinuation { continuation in
-            let queue = DispatchQueue(label: "com.pixmabar.bjnp.\(UUID().uuidString)")
+            let queue = Self.udpQueue
             let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .udp)
             let gate = BJNPContinuationGate(connection: connection, continuation: continuation)
 
-            queue.asyncAfter(deadline: .now() + timeoutSeconds) {
+            let timeoutWork = DispatchWorkItem {
                 gate.finish(.failure(BJNPError.timeout))
             }
+            gate.attachTimeout(timeoutWork)
+            queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutWork)
 
             connection.stateUpdateHandler = { state in
                 switch state {
@@ -275,12 +278,24 @@ public struct BJNPClient: Sendable {
 private final class BJNPContinuationGate: @unchecked Sendable {
     private let lock = NSLock()
     private var finished = false
+    private var timeoutWork: DispatchWorkItem?
     private let connection: NWConnection
     private let continuation: CheckedContinuation<Data, Error>
 
     init(connection: NWConnection, continuation: CheckedContinuation<Data, Error>) {
         self.connection = connection
         self.continuation = continuation
+    }
+
+    func attachTimeout(_ item: DispatchWorkItem) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            item.cancel()
+            return
+        }
+        timeoutWork = item
+        lock.unlock()
     }
 
     func finish(_ result: Result<Data, Error>) {
@@ -290,7 +305,11 @@ private final class BJNPContinuationGate: @unchecked Sendable {
             return
         }
         finished = true
+        let work = timeoutWork
+        timeoutWork = nil
         lock.unlock()
+        work?.cancel()
+        connection.stateUpdateHandler = nil
         connection.cancel()
         continuation.resume(with: result)
     }

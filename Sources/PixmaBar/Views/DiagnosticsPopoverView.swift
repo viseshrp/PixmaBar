@@ -150,11 +150,14 @@ public struct LiveStreamPopoverView: View {
 
             Divider()
 
+            let sched = store.effectiveSyncSchedule
             VStack(alignment: .leading, spacing: 5) {
+                row("Power Mode", sched.modeLabel)
+                row("Power Source", store.isLowPowerMode ? "Low Power Mode" : (store.isOnBattery ? "Battery" : "AC Power"))
                 row("WS-Eventing Push", store.isPushSubscribed ? "Subscribed (Print + Scan)" : "Connecting…")
                 row("Push Events Received", "\(store.pushEventCount)")
-                row("BJNP Fast Heartbeat", "Every 2.5s (UDP 8611)")
-                row("Full IPP / RUI Sync", store.pollingIntervalSeconds > 0 ? "Every \(store.pollingIntervalSeconds)s" : "On Event")
+                row("BJNP Heartbeat", sched.bjnpHeartbeatSeconds.map { "Every \($0)s (UDP 8611)" } ?? "Paused")
+                row("Full IPP Sync", sched.fullSyncSeconds.map { "Every \($0)s" } ?? "Push / On Open")
                 if let last = store.lastLivePulseAt {
                     row("Last Live Update", last.formatted(date: .omitted, time: .standard))
                 }
