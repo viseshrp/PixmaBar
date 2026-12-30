@@ -205,8 +205,30 @@ public struct InkCartridge: Identifiable, Hashable, Sendable, Codable {
         slotCode.uppercased() == "CL" || name.lowercased().contains("color") || hexColors.count > 1
     }
 
+    /// Reconciles raw Canon BJNP `CTK` status (`SET`, `LOW`, `LLOW`, `EMPTY`, `NO`) with the numeric
+    /// `levelPercent` and IPP `lowThreshold` (15%). Canon MX490 keeps reporting `CTK:BK,SET` even after
+    /// `CIR` drops to `10%` (below `marker-low-levels = 15`), so raw `health` alone would mislabel `10%` as "OK".
+    public var effectiveHealth: CartridgeHealth {
+        switch health {
+        case .empty, .missing:
+            return health
+        case .veryLow:
+            return .veryLow
+        case .low:
+            return levelPercent == 0 ? .veryLow : .low
+        case .ok, .unknown:
+            if levelPercent == 0 { return .veryLow }
+            if levelPercent <= lowThreshold { return .low }
+            return health
+        }
+    }
+
     public var isLow: Bool {
-        levelPercent <= lowThreshold || health.isAttentionNeeded
+        levelPercent <= lowThreshold || effectiveHealth.isAttentionNeeded
+    }
+
+    public var isCriticallyLow: Bool {
+        levelPercent == 0 || effectiveHealth == .veryLow || effectiveHealth == .empty || effectiveHealth == .missing
     }
 }
 
@@ -283,6 +305,27 @@ public struct PrintJobRecord: Identifiable, Hashable, Sendable, Codable {
         stateCode == 3 || stateCode == 4 || stateCode == 5 || stateCode == 6
     }
 
+    public var isCanceled: Bool {
+        stateCode == 7
+    }
+
+    public var isAborted: Bool {
+        stateCode == 8
+    }
+
+    public var isCompletedSuccessfully: Bool {
+        stateCode == 9
+    }
+
+    public var failureReasonSummary: String? {
+        let meaningful = stateReasons.filter {
+            let lower = $0.lowercased()
+            return lower != "none" && lower != "job-completed-successfully" && lower != "job-printing"
+        }
+        guard !meaningful.isEmpty else { return nil }
+        return meaningful.joined(separator: ", ")
+    }
+
     public var completedAgoSeconds: Int? {
         guard let up = printerUpTimeSnapshot, let done = timeAtCompleted, up >= done else { return nil }
         return up - done
@@ -297,7 +340,8 @@ public struct BJNPStatusSnapshot: Sendable, Codable, Hashable {
     public var rawBSCCe: String
     public var bscceFields: [String: String]
     public var warningCode: String?      // DWS:1499
-    public var coverState: String?       // DOC:4,00,NO -> "Closed"
+    public var operatorCallCode: String? // DOC:4,00,1003 -> "1003" (nil when NO)
+    public var coverState: String?       // "Closed" or "Open" (true only for cover-open DOC codes 1200/1202/1203)
     public var isCoverOpen: Bool
     public var jobBusy: Bool             // DJS != NO || DBS != NO
     public var inputBin: String?
@@ -311,6 +355,7 @@ public struct BJNPStatusSnapshot: Sendable, Codable, Hashable {
         rawBSCCe: String,
         bscceFields: [String: String],
         warningCode: String?,
+        operatorCallCode: String? = nil,
         coverState: String?,
         isCoverOpen: Bool,
         jobBusy: Bool,
@@ -324,11 +369,137 @@ public struct BJNPStatusSnapshot: Sendable, Codable, Hashable {
         self.rawBSCCe = rawBSCCe
         self.bscceFields = bscceFields
         self.warningCode = warningCode
+        self.operatorCallCode = operatorCallCode
         self.coverState = coverState
         self.isCoverOpen = isCoverOpen
         self.jobBusy = jobBusy
         self.inputBin = inputBin
         self.cartridges = cartridges
+    }
+
+    /// Active Canon support code from `<ivec:current_support_code>` or `BSCCe` `DOC:` operator call.
+    public var activeSupportCode: String? {
+        let sc = supportCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sc.isEmpty && sc.uppercased() != "NO" && sc != "00" {
+            return sc
+        }
+        if let op = operatorCallCode?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !op.isEmpty && op.uppercased() != "NO" && op != "00" {
+            return op
+        }
+        return nil
+    }
+}
+
+/// Verified Canon PIXMA MX490 support code classification for BJNP `DOC:`, `DWS:`, and `<ivec:current_support_code>`.
+public enum CanonSupportCodeCategory: String, Sendable, Hashable {
+    case coverOpen
+    case paperEmpty
+    case paperJam
+    case paperMismatch
+    case outputTrayClosed
+    case inkLow
+    case inkEmpty
+    case cartridgeError
+    case hardwareError
+    case other
+}
+
+public struct CanonSupportCodeInfo: Sendable, Hashable {
+    public let code: String
+    public let category: CanonSupportCodeCategory
+    public let title: String
+    public let explanation: String
+
+    public static let coverOpenCodes: Set<String> = ["1200", "1202", "1203"]
+    public static let paperEmptyCodes: Set<String> = ["1000", "1001", "1002", "1003"]
+    public static let paperJamCodes: Set<String> = ["1300", "1303", "1304", "1310", "2801"]
+    public static let inkLowCodes: Set<String> = ["1499", "1600", "1660"]
+    public static let inkEmptyCodes: Set<String> = ["1684", "1686", "1688", "1689"]
+
+    public static func isCoverOpenCode(_ code: String) -> Bool {
+        coverOpenCodes.contains(code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
+    }
+
+    public static func isInkWarningCode(_ code: String) -> Bool {
+        let c = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return inkLowCodes.contains(c) || inkEmptyCodes.contains(c)
+    }
+
+    public static func describe(_ rawCode: String) -> CanonSupportCodeInfo {
+        let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        switch code {
+        case "1000", "1001", "1002", "1003":
+            return CanonSupportCodeInfo(
+                code: code,
+                category: .paperEmpty,
+                title: "Out of Paper / Cassette Feed Error (\(code))",
+                explanation: "The MX490 front paper cassette is out of paper or failed to feed a sheet. Load plain Letter/A4 paper, seat the front tray firmly, and press OK on the printer."
+            )
+        case "1200", "1202", "1203":
+            return CanonSupportCodeInfo(
+                code: code,
+                category: .coverOpen,
+                title: "Printer Cover Is Open (\(code))",
+                explanation: "Close the MX490 top cartridge access cover so printing and scanning can resume."
+            )
+        case "1250", "1251":
+            return CanonSupportCodeInfo(
+                code: code,
+                category: .outputTrayClosed,
+                title: "Paper Output Tray Closed (\(code))",
+                explanation: "Open the front paper output tray extension on the MX490 and press OK to resume."
+            )
+        case "1300", "1303", "1304", "1310", "2801":
+            return CanonSupportCodeInfo(
+                code: code,
+                category: .paperJam,
+                title: "Paper Jam Detected (\(code))",
+                explanation: "Clear any jammed sheet gently from the front cassette, rear transport, or top ADF feeder, then press OK. Run Roller Cleaning in Maintenance if misfeeds repeat."
+            )
+        case "1401", "1403", "1405", "1485", "1682":
+            return CanonSupportCodeInfo(
+                code: code,
+                category: .cartridgeError,
+                title: "FINE Cartridge Not Recognized (\(code))",
+                explanation: "One of the FINE cartridges (PG-245 Black or CL-246 Color) is not seated properly or cannot be recognized. Open the cover and snap both cartridges firmly into place."
+            )
+        case "1499", "1600", "1660":
+            return CanonSupportCodeInfo(
+                code: code,
+                category: .inkLow,
+                title: "Ink Running Low (\(code))",
+                explanation: "Canon firmware estimates an ink cartridge is running low. You can keep printing until output fades, then replace the cartridge."
+            )
+        case "1684", "1686", "1688", "1689":
+            return CanonSupportCodeInfo(
+                code: code,
+                category: .inkEmpty,
+                title: "Ink Has Run Out (\(code))",
+                explanation: "Canon firmware reports an ink cartridge is empty. Replace the cartridge, or hold the Stop button on the MX490 for 5 seconds to disable ink-level detection."
+            )
+        case "2110", "2113", "2114":
+            return CanonSupportCodeInfo(
+                code: code,
+                category: .paperMismatch,
+                title: "Paper Size or Type Mismatch (\(code))",
+                explanation: "The loaded paper size/type doesn't match the print job. Press OK on the MX490 or adjust Paper Setting Mismatch Detection in Maintenance → Custom Settings."
+            )
+        case "5100", "5200", "6000", "B200", "B203":
+            return CanonSupportCodeInfo(
+                code: code,
+                category: .hardwareError,
+                title: "Canon Hardware Service Error (\(code))",
+                explanation: "The MX490 reported an internal mechanical or print-head error (\(code)). Check for obstructions, power-cycle the printer, and reconnect."
+            )
+        default:
+            return CanonSupportCodeInfo(
+                code: code,
+                category: .other,
+                title: "Canon Support Code \(code)",
+                explanation: "The MX490 reported active operator code \(code). Check the printer LCD panel or try Error Recovery."
+            )
+        }
     }
 }
 
@@ -459,7 +630,7 @@ public struct PrinterTelemetry: Sendable, Codable, Hashable {
         cartridges.contains(where: { $0.isLow }) ||
         stateReasons.contains(where: { $0 != "none" }) ||
         (bjnpStatus?.isCoverOpen == true) ||
-        !(bjnpStatus?.supportCode.isEmpty ?? true)
+        (bjnpStatus?.activeSupportCode != nil)
     }
 
     public var formattedUptime: String {

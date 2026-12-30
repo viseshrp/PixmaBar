@@ -118,10 +118,20 @@ public struct BJNPClient: Sendable {
         let cartridges = parseCartridges(fields: fields)
         let dws = fields["DWS"]
         let doc = fields["DOC"]
+        // DOC format: "<class>,<subcode>,<support_code>" (e.g. "4,00,NO", "4,00,1003", "4,00,1200")
+        // It is Canon's Device Operator Call — NOT solely cover status!
+        let operatorCallCode: String? = {
+            guard let doc else { return nil }
+            let parts = doc.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard let last = parts.last, !last.isEmpty else { return nil }
+            let upper = last.uppercased()
+            if upper == "NO" || upper == "00" || upper == "NONE" { return nil }
+            return last
+        }()
         let isCoverOpen: Bool = {
-            guard let doc else { return false }
-            let parts = doc.split(separator: ",")
-            return parts.last.map { $0.uppercased() != "NO" } ?? false
+            if let op = operatorCallCode, CanonSupportCodeInfo.isCoverOpenCode(op) { return true }
+            if !supportCode.isEmpty, CanonSupportCodeInfo.isCoverOpenCode(supportCode) { return true }
+            return false
         }()
         let jobBusy = (fields["DJS"]?.uppercased() ?? "NO") != "NO" || (fields["DBS"]?.uppercased() ?? "NO") != "NO"
 
@@ -133,6 +143,7 @@ public struct BJNPClient: Sendable {
             rawBSCCe: rawBSCCe,
             bscceFields: fields,
             warningCode: dws,
+            operatorCallCode: operatorCallCode,
             coverState: isCoverOpen ? "Open" : "Closed",
             isCoverOpen: isCoverOpen,
             jobBusy: jobBusy,
@@ -199,16 +210,20 @@ public struct BJNPClient: Sendable {
         return orderedSlots.map { slot in
             let isColor = slot == "CL"
             let modelInfo = modelMap[slot]
-            return InkCartridge(
+            let level = levels[slot] ?? 0
+            let rawHealth = healthMap[slot] ?? .unknown
+            var cart = InkCartridge(
                 slotCode: slot,
                 name: modelInfo?.label ?? (isColor ? "Color" : "Black"),
                 modelPartNumber: modelInfo?.part,
-                levelPercent: levels[slot] ?? 0,
+                levelPercent: level,
                 lowThreshold: 15,
                 hexColors: isColor ? ["#39D2E7", "#D945DD", "#DFD31D"] : ["#101010"],
-                health: healthMap[slot] ?? .unknown,
+                health: rawHealth,
                 authState: authMap[slot]
             )
+            cart.health = cart.effectiveHealth
+            return cart
         }
     }
 

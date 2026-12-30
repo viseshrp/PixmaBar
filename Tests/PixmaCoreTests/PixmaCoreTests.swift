@@ -238,6 +238,106 @@ struct BJNPAndWSDParserTests {
         #expect(bk?.modelPartNumber == "PG-245")
         #expect(bk?.levelPercent == 60)
         #expect(bk?.health == .ok)
+        #expect(bk?.effectiveHealth == .ok)
+        #expect(snap.operatorCallCode == nil)
+        #expect(snap.activeSupportCode == nil)
+    }
+
+    @Test("BJNP reconciles 10% Black CTK:SET to Low and parses DOC:4,00,1003 as Out of Paper instead of Cover Open")
+    func testBJNP10PercentHealthAndDOCSupportCodes() throws {
+        // Real captured MX490 payload during out-of-paper (1003) with PG-245 at 10% (CTK still reports SET)
+        let xml1003 = """
+        <?xml version="1.0" encoding="utf-8" ?>
+        <cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/" xmlns:cijn="http://www.canon.com/ns/wdp/2008/01/print/">
+          <ivec:contents>
+            <ivec:operation>GetStatusResponse</ivec:operation>
+            <ivec:param_set servicetype="print">
+              <ivec:response>OK</ivec:response>
+              <ivec:status>notready</ivec:status>
+              <ivec:status_detail>DeviceBusy</ivec:status_detail>
+              <cijn:IJPrinterStatus>
+                <cijn:Name>BSCCe</cijn:Name>
+                <cijn:ReadData><![CDATA[BST:2C;CTK:CL,LLOW,/,BK,SET;CIR:CL=000,BK=010;DJS:NO;DBS:DS;DWS:1499;DOC:4,00,1003;TCA:CL,AC,/,BK,AC;TNI:CL,CL-246<Color>,/,BK,PG-245<Black>;]]></cijn:ReadData>
+              </cijn:IJPrinterStatus>
+              <ivec:current_support_code>1003</ivec:current_support_code>
+            </ivec:param_set>
+          </ivec:contents>
+        </cmd>
+        """
+        let snap1003 = BJNPClient.parseStatusXML(xml1003)
+        #expect(snap1003.operatorCallCode == "1003")
+        #expect(snap1003.activeSupportCode == "1003")
+        #expect(snap1003.isCoverOpen == false)
+        #expect(snap1003.coverState == "Closed")
+
+        let bk = snap1003.cartridges.first(where: { $0.slotCode == "BK" })
+        #expect(bk?.levelPercent == 10)
+        #expect(bk?.health == .low)
+        #expect(bk?.effectiveHealth == .low)
+        #expect(bk?.effectiveHealth.displayLabel == "Low")
+        #expect(bk?.isLow == true)
+        #expect(bk?.isCriticallyLow == false)
+
+        let cl = snap1003.cartridges.first(where: { $0.slotCode == "CL" })
+        #expect(cl?.levelPercent == 0)
+        #expect(cl?.effectiveHealth == .veryLow)
+        #expect(cl?.isCriticallyLow == true)
+
+        // Real cover-open code (1200) sets isCoverOpen == true
+        let xml1200 = """
+        <cmd xmlns:ivec="http://www.canon.com/ns/cmd/2008/07/common/" xmlns:cijn="http://www.canon.com/ns/wdp/2008/01/print/">
+          <ivec:contents><ivec:param_set servicetype="print">
+            <ivec:status>notready</ivec:status>
+            <cijn:IJPrinterStatus><cijn:ReadData><![CDATA[DOC:4,00,1200;CIR:CL=000,BK=000;CTK:CL,LLOW,/,BK,SET;]]></cijn:ReadData></cijn:IJPrinterStatus>
+            <ivec:current_support_code>1200</ivec:current_support_code>
+          </ivec:param_set></ivec:contents>
+        </cmd>
+        """
+        let snap1200 = BJNPClient.parseStatusXML(xml1200)
+        #expect(snap1200.isCoverOpen == true)
+        #expect(snap1200.coverState == "Open")
+        #expect(snap1200.activeSupportCode == "1200")
+        let bkEmpty = snap1200.cartridges.first(where: { $0.slotCode == "BK" })
+        #expect(bkEmpty?.effectiveHealth == .veryLow)
+        #expect(bkEmpty?.isCriticallyLow == true)
+
+        // Support code classifications & PrintJobRecord aborted status helpers
+        #expect(CanonSupportCodeInfo.describe("1003").category == .paperEmpty)
+        #expect(CanonSupportCodeInfo.describe("1200").category == .coverOpen)
+        #expect(CanonSupportCodeInfo.describe("1300").category == .paperJam)
+        #expect(CanonSupportCodeInfo.describe("1688").category == .inkEmpty)
+        #expect(CanonSupportCodeInfo.describe("1499").category == .inkLow)
+        #expect(CanonSupportCodeInfo.describe("1401").category == .cartridgeError)
+        #expect(CanonSupportCodeInfo.describe("2110").category == .paperMismatch)
+        #expect(CanonSupportCodeInfo.describe("5100").category == .hardwareError)
+
+        let abortedJob = PrintJobRecord(
+            id: 3,
+            uri: "ipp://192.168.68.73/jobs?3",
+            name: "Doc.pdf",
+            userName: "visesh",
+            stateCode: 8,
+            stateReasons: ["aborted-by-system"],
+            impressions: 2,
+            impressionsCompleted: 1
+        )
+        #expect(abortedJob.isAborted == true)
+        #expect(abortedJob.isCompletedSuccessfully == false)
+        #expect(abortedJob.failureReasonSummary == "aborted-by-system")
+
+        let okJob = PrintJobRecord(
+            id: 2,
+            uri: "ipp://192.168.68.73/jobs?2",
+            name: "Doc2.pdf",
+            userName: "visesh",
+            stateCode: 9,
+            stateReasons: ["job-completed-successfully"],
+            impressions: 2,
+            impressionsCompleted: 2
+        )
+        #expect(okJob.isCompletedSuccessfully == true)
+        #expect(okJob.isAborted == false)
+        #expect(okJob.failureReasonSummary == nil)
     }
 
     @Test("WSD MTOM multipart/related extracts binary JPEG cleanly & detects ADF exhaustion fault")
