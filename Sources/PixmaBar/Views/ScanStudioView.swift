@@ -1527,8 +1527,7 @@ public struct ScanStudioView: View {
                         }
 
                         if store.googleDriveSignedIn {
-                            let folderName = store.googleDriveFolders.first(where: { $0.id == store.selectedGoogleDriveFolderID })?.name ?? "My Drive"
-                            Text("\(store.googleDriveAccountEmail ?? "Signed in") · \(folderName)")
+                            Text("\(store.googleDriveAccountEmail ?? "Signed in") · \(store.selectedGoogleDriveFolderName)")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -2485,14 +2484,36 @@ private struct GoogleDriveUploadSheet: View {
 
     @State private var fileName: String = ""
     @State private var applyAllZooms: Bool = true
+    @State private var breadcrumbStack: [GoogleDriveFolder] = [.myDriveRoot]
+    @State private var visibleFolders: [GoogleDriveFolder] = []
+    @State private var folderSearchText: String = ""
+    @State private var searchDebounceTask: Task<Void, Never>?
     @State private var showNewFolderRow: Bool = false
     @State private var newFolderName: String = ""
     @State private var showManualClientFields: Bool = false
     @State private var manualClientID: String = ""
     @State private var manualClientSecret: String = ""
 
+    private var currentBrowsedFolder: GoogleDriveFolder {
+        breadcrumbStack.last ?? .myDriveRoot
+    }
+
     private var zoomedPages: [ScannedPage] {
         store.scannedPages.filter(\.viewportState.isZoomed)
+    }
+
+    private var destinationDisplayPath: String {
+        if store.selectedGoogleDriveFolderID == GoogleDriveFolder.myDriveRoot.id {
+            return "My Drive"
+        }
+        if let idx = breadcrumbStack.firstIndex(where: { $0.id == store.selectedGoogleDriveFolderID }) {
+            return breadcrumbStack[...idx].map(\.name).joined(separator: " / ")
+        }
+        if visibleFolders.contains(where: { $0.id == store.selectedGoogleDriveFolderID }) && folderSearchText.trimmingCharacters(in: .whitespaces).isEmpty {
+            let prefix = breadcrumbStack.map(\.name).joined(separator: " / ")
+            return "\(prefix) / \(store.selectedGoogleDriveFolderName)"
+        }
+        return store.selectedGoogleDriveFolderName
     }
 
     var body: some View {
@@ -2591,20 +2612,42 @@ private struct GoogleDriveUploadSheet: View {
             }
         }
         .padding(18)
-        .frame(width: 470)
+        .frame(width: 520)
         .onAppear {
             store.reloadGoogleDriveKeychainState()
             let fmt = DateFormatter()
             fmt.dateFormat = "yyyy-MM-dd_HHmm"
             fileName = "Canon_MX490_Scan_\(fmt.string(from: Date())).\(exportFormat.fileExtension)"
             if store.googleDriveSignedIn {
-                Task { await store.refreshGoogleDriveFolders() }
+                loadCurrentFolderChildren()
+            }
+        }
+        .onChange(of: store.googleDriveSignedIn) { _, signedIn in
+            if signedIn {
+                breadcrumbStack = [.myDriveRoot]
+                folderSearchText = ""
+                loadCurrentFolderChildren()
             }
         }
         .onChange(of: exportFormat) { _, newFmt in
             let base = (fileName as NSString).deletingPathExtension
             if !base.isEmpty {
                 fileName = "\(base).\(newFmt.fileExtension)"
+            }
+        }
+        .onChange(of: folderSearchText) { _, newQuery in
+            searchDebounceTask?.cancel()
+            let trimmed = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                loadCurrentFolderChildren()
+            } else {
+                searchDebounceTask = Task {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    guard !Task.isCancelled else { return }
+                    let hits = await store.searchGoogleDriveFolders(matching: trimmed)
+                    guard !Task.isCancelled else { return }
+                    visibleFolders = hits
+                }
             }
         }
     }
@@ -2719,6 +2762,30 @@ private struct GoogleDriveUploadSheet: View {
 
     private var uploadFormSection: some View {
         VStack(alignment: .leading, spacing: 11) {
+            if !store.googleDriveHasFullDriveScope {
+                HStack(spacing: 8) {
+                    Image(systemName: "folder.badge.questionmark")
+                        .foregroundStyle(PixmaTheme.warnAmber)
+                    Text("Re-authorize once to save into any existing Drive folder (not just PixmaBar Scans).")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(store.isAuthenticatingGoogleDrive ? "Opening…" : "Grant Access") {
+                        Task {
+                            await store.connectGoogleDrive()
+                            loadCurrentFolderChildren()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .disabled(store.isAuthenticatingGoogleDrive)
+                }
+                .padding(9)
+                .background(PixmaTheme.warnAmber.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(PixmaTheme.warnAmber.opacity(0.35), lineWidth: 0.75))
+            }
+
             VStack(alignment: .leading, spacing: 4) {
                 Text("File Name")
                     .font(.system(size: 11.5, weight: .medium))
@@ -2726,20 +2793,26 @@ private struct GoogleDriveUploadSheet: View {
                     .textFieldStyle(.roundedBorder)
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Google Drive Folder")
+            // Interactive Browsable & Searchable Google Drive Folder Picker
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("Choose Google Drive Folder")
                         .font(.system(size: 11.5, weight: .medium))
                     Spacer()
                     Button {
-                        Task { await store.refreshGoogleDriveFolders() }
+                        if folderSearchText.trimmingCharacters(in: .whitespaces).isEmpty {
+                            loadCurrentFolderChildren()
+                        } else {
+                            let q = folderSearchText
+                            Task { visibleFolders = await store.searchGoogleDriveFolders(matching: q) }
+                        }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                     .disabled(store.isLoadingGoogleDriveFolders)
-                    .help("Refresh Drive folders")
+                    .help("Refresh folders")
 
                     Button {
                         showNewFolderRow.toggle()
@@ -2750,28 +2823,187 @@ private struct GoogleDriveUploadSheet: View {
                     .controlSize(.mini)
                 }
 
-                Picker("Folder", selection: $store.selectedGoogleDriveFolderID) {
-                    ForEach(store.googleDriveFolders) { folder in
-                        Text(folder.name).tag(folder.id)
+                // Search bar across all Drive folders
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    TextField("Search all Google Drive folders…", text: $folderSearchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                    if !folderSearchText.isEmpty {
+                        Button {
+                            folderSearchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .labelsHidden()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.75))
 
                 if showNewFolderRow {
                     HStack(spacing: 6) {
-                        TextField("Folder name (e.g. Receipts)", text: $newFolderName)
+                        TextField("New folder inside \(currentBrowsedFolder.name)", text: $newFolderName)
                             .textFieldStyle(.roundedBorder)
                         Button("Create") {
                             let name = newFolderName
                             newFolderName = ""
                             showNewFolderRow = false
-                            Task { await store.createGoogleDriveFolder(named: name) }
+                            Task {
+                                if let created = await store.createGoogleDriveFolder(named: name, inParentID: currentBrowsedFolder.id) {
+                                    if !visibleFolders.contains(where: { $0.id == created.id }) {
+                                        visibleFolders.insert(created, at: 0)
+                                    }
+                                }
+                            }
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(newFolderName.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
-                    .padding(.top, 2)
+                }
+
+                // Folder Browser Container (Breadcrumbs + Scrollable Subfolder List)
+                VStack(spacing: 0) {
+                    // Breadcrumbs bar (click any folder to jump up or select it)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(Array(breadcrumbStack.enumerated()), id: \.element.id) { idx, crumb in
+                                if idx > 0 {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                let isSelectedCrumb = (crumb.id == store.selectedGoogleDriveFolderID)
+                                Button {
+                                    folderSearchText = ""
+                                    breadcrumbStack = Array(breadcrumbStack.prefix(idx + 1))
+                                    store.selectGoogleDriveFolder(crumb)
+                                    loadCurrentFolderChildren()
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: idx == 0 ? "internaldrive" : "folder")
+                                            .font(.system(size: 10))
+                                        Text(crumb.name)
+                                            .font(.system(size: 11, weight: isSelectedCrumb ? .semibold : .regular))
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(isSelectedCrumb ? Color.accentColor.opacity(0.16) : Color.clear, in: Capsule())
+                                    .foregroundStyle(isSelectedCrumb ? Color.accentColor : .primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                    }
+
+                    Divider()
+
+                    // Scrollable folder list
+                    Group {
+                        if store.isLoadingGoogleDriveFolders && visibleFolders.isEmpty {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Loading Google Drive folders…")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if visibleFolders.isEmpty {
+                            VStack(spacing: 4) {
+                                Text(folderSearchText.isEmpty
+                                    ? "No subfolders inside “\(currentBrowsedFolder.name)”"
+                                    : "No folders matching “\(folderSearchText)”")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                if folderSearchText.isEmpty {
+                                    Text("File will be saved directly in “\(currentBrowsedFolder.name)”.")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(8)
+                        } else {
+                            ScrollView {
+                                LazyVStack(spacing: 2) {
+                                    ForEach(visibleFolders) { folder in
+                                        let isSelected = (folder.id == store.selectedGoogleDriveFolderID)
+                                        HStack(spacing: 8) {
+                                            Button {
+                                                store.selectGoogleDriveFolder(folder)
+                                            } label: {
+                                                HStack(spacing: 7) {
+                                                    Image(systemName: isSelected ? "folder.fill" : "folder")
+                                                        .font(.system(size: 12.5))
+                                                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                                                    Text(folder.name)
+                                                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(1)
+                                                        .truncationMode(.tail)
+                                                    Spacer(minLength: 4)
+                                                    if isSelected {
+                                                        Image(systemName: "checkmark")
+                                                            .font(.system(size: 10.5, weight: .bold))
+                                                            .foregroundStyle(Color.accentColor)
+                                                    }
+                                                }
+                                                .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+
+                                            Button {
+                                                openFolder(folder)
+                                            } label: {
+                                                Image(systemName: "chevron.right")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(.secondary)
+                                                    .frame(width: 22, height: 22)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("Open “\(folder.name)” to browse subfolders")
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .fill(isSelected ? Color.accentColor.opacity(0.13) : Color.clear)
+                                        )
+                                        .onTapGesture(count: 2) {
+                                            openFolder(folder)
+                                        }
+                                    }
+                                }
+                                .padding(5)
+                            }
+                        }
+                    }
+                    .frame(height: 150)
+                }
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.75))
+
+                HStack(spacing: 5) {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color.accentColor)
+                    Text("Saving into:")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Text(destinationDisplayPath)
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
                 }
             }
 
@@ -2825,6 +3057,27 @@ private struct GoogleDriveUploadSheet: View {
                 }
             }
         }
+    }
+
+    private func loadCurrentFolderChildren() {
+        let targetID = currentBrowsedFolder.id
+        Task {
+            let children = await store.listGoogleDriveChildFolders(in: targetID)
+            visibleFolders = children
+        }
+    }
+
+    private func openFolder(_ folder: GoogleDriveFolder) {
+        if !folderSearchText.isEmpty {
+            folderSearchText = ""
+            breadcrumbStack = [.myDriveRoot, folder]
+        } else if let existingIdx = breadcrumbStack.firstIndex(where: { $0.id == folder.id }) {
+            breadcrumbStack = Array(breadcrumbStack.prefix(existingIdx + 1))
+        } else {
+            breadcrumbStack.append(folder)
+        }
+        store.selectGoogleDriveFolder(folder)
+        loadCurrentFolderChildren()
     }
 
     private func openClientJSONPanel() {

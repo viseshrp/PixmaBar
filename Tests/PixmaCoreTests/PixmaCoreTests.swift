@@ -1231,7 +1231,7 @@ struct GoogleDriveClientTests {
         #expect(items["redirect_uri"] == "http://127.0.0.1:54321/callback")
         #expect(items["code_challenge_method"] == "S256")
         #expect(items["access_type"] == "offline")
-        #expect(items["scope"]?.contains("drive.file") == true)
+        #expect(items["scope"]?.contains("https://www.googleapis.com/auth/drive") == true)
 
         let reqText = "GET /callback?state=xyz123&code=4%2F0AfJohXtest&scope=email HTTP/1.1\r\nHost: 127.0.0.1:54321\r\n\r\n"
         let cb = GoogleDriveClient.parseLoopbackCallback(httpRequestText: reqText)
@@ -1345,7 +1345,7 @@ struct GoogleDriveClientTests {
             if url.host == "oauth2.googleapis.com" && path == "/token" {
                 state.lock.withLock { state.refreshedCount += 1 }
                 let json = Data("""
-                {"access_token":"fresh-access-token","expires_in":3600,"token_type":"Bearer"}
+                {"access_token":"fresh-access-token","expires_in":3600,"token_type":"Bearer","scope":"https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email"}
                 """.utf8)
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, json)
             }
@@ -1420,7 +1420,14 @@ struct GoogleDriveClientTests {
         #expect(state.lock.withLock { state.refreshedCount } == 1)
         #expect(backend.loadTokenBundle()?.accessToken == "fresh-access-token")
         #expect(backend.loadTokenBundle()?.refreshToken == "valid-refresh-token")
-        #expect(folders.map(\.name) == ["My Drive (Root)", "PixmaBar Scans", "Taxes"])
+        #expect(backend.loadTokenBundle()?.hasFullDriveScope == true)
+        #expect(folders.map(\.name) == ["My Drive", "PixmaBar Scans", "Taxes"])
+
+        // Hierarchical child-folder listing and folder search work cleanly
+        let rootChildren = try await client.listChildFolders(in: "root")
+        #expect(rootChildren.count == 2)
+        let searchHits = try await client.searchFolders(matching: "Tax")
+        #expect(searchHits.contains(where: { $0.name == "Taxes" }))
 
         // Creating a missing folder sends folder metadata and returns created folder
         let receipts = try await client.findOrCreateFolder(named: "Receipts")

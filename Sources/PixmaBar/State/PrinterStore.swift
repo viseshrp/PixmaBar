@@ -296,10 +296,14 @@ public final class PrinterStore {
     public var googleDriveClientConfigured: Bool = false
     public var googleDriveClientIDPreview: String?
     public var googleDriveSignedIn: Bool = false
+    public var googleDriveHasFullDriveScope: Bool = false
     public var googleDriveAccountEmail: String?
     public var googleDriveFolders: [GoogleDriveFolder] = [.myDriveRoot]
     public var selectedGoogleDriveFolderID: String {
         didSet { UserDefaults.standard.set(selectedGoogleDriveFolderID, forKey: "pixmabar.gdriveFolderID") }
+    }
+    public var selectedGoogleDriveFolderName: String {
+        didSet { UserDefaults.standard.set(selectedGoogleDriveFolderName, forKey: "pixmabar.gdriveFolderName") }
     }
     public var isAuthenticatingGoogleDrive: Bool = false
     public var isLoadingGoogleDriveFolders: Bool = false
@@ -371,6 +375,7 @@ public final class PrinterStore {
         self.menuBarStyle = MenuBarDisplayStyle(rawValue: styleRaw) ?? .barsOnly
         self.blackAndWhiteOnlyMode = UserDefaults.standard.bool(forKey: "pixmabar.bwOnlyMode")
         self.selectedGoogleDriveFolderID = UserDefaults.standard.string(forKey: "pixmabar.gdriveFolderID") ?? GoogleDriveFolder.myDriveRoot.id
+        self.selectedGoogleDriveFolderName = UserDefaults.standard.string(forKey: "pixmabar.gdriveFolderName") ?? GoogleDriveFolder.myDriveRoot.name
         self.usageDatabase = usageStore.snapshot()
 
         reloadGoogleDriveKeychainState()
@@ -2387,10 +2392,20 @@ public final class PrinterStore {
 
         if let tokens = GoogleDriveCredentialStore.loadTokenBundle() {
             googleDriveSignedIn = true
+            googleDriveHasFullDriveScope = tokens.hasFullDriveScope
             googleDriveAccountEmail = tokens.accountEmail
         } else {
             googleDriveSignedIn = false
+            googleDriveHasFullDriveScope = false
             googleDriveAccountEmail = nil
+        }
+    }
+
+    public func selectGoogleDriveFolder(_ folder: GoogleDriveFolder) {
+        selectedGoogleDriveFolderID = folder.id
+        selectedGoogleDriveFolderName = folder.name
+        if !googleDriveFolders.contains(where: { $0.id == folder.id }) {
+            googleDriveFolders.append(folder)
         }
     }
 
@@ -2470,7 +2485,7 @@ public final class PrinterStore {
             // Ensure default "PixmaBar Scans" folder is ready and load existing folders
             if selectedGoogleDriveFolderID == GoogleDriveFolder.myDriveRoot.id,
                let defaultFolder = try? await googleDrive.findOrCreateFolder(named: "PixmaBar Scans") {
-                selectedGoogleDriveFolderID = defaultFolder.id
+                selectGoogleDriveFolder(defaultFolder)
             }
             await refreshGoogleDriveFolders()
         } catch {
@@ -2486,6 +2501,7 @@ public final class PrinterStore {
                 reloadGoogleDriveKeychainState()
                 googleDriveFolders = [.myDriveRoot]
                 selectedGoogleDriveFolderID = GoogleDriveFolder.myDriveRoot.id
+                selectedGoogleDriveFolderName = GoogleDriveFolder.myDriveRoot.name
                 lastGoogleDriveUploadLink = nil
                 googleDriveStatusIsError = false
                 googleDriveStatusMessage = "Signed out of Google Drive."
@@ -2500,8 +2516,10 @@ public final class PrinterStore {
         do {
             let folders = try await googleDrive.listFolders()
             googleDriveFolders = folders
-            if !folders.contains(where: { $0.id == selectedGoogleDriveFolderID }) {
-                selectedGoogleDriveFolderID = folders.first?.id ?? GoogleDriveFolder.myDriveRoot.id
+            if let match = folders.first(where: { $0.id == selectedGoogleDriveFolderID }) {
+                selectedGoogleDriveFolderName = match.name
+            } else if selectedGoogleDriveFolderID == GoogleDriveFolder.myDriveRoot.id {
+                selectedGoogleDriveFolderName = GoogleDriveFolder.myDriveRoot.name
             }
         } catch {
             googleDriveStatusIsError = true
@@ -2509,22 +2527,53 @@ public final class PrinterStore {
         }
     }
 
-    public func createGoogleDriveFolder(named name: String) async {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard googleDriveSignedIn, !trimmed.isEmpty else { return }
+    public func listGoogleDriveChildFolders(in parentID: String) async -> [GoogleDriveFolder] {
+        guard googleDriveSignedIn else { return [] }
         isLoadingGoogleDriveFolders = true
         defer { isLoadingGoogleDriveFolders = false }
         do {
-            let parent = selectedGoogleDriveFolderID == GoogleDriveFolder.myDriveRoot.id ? nil : selectedGoogleDriveFolderID
-            let created = try await googleDrive.findOrCreateFolder(named: trimmed, parentID: parent)
-            let folders = try await googleDrive.listFolders()
-            googleDriveFolders = folders.contains(where: { $0.id == created.id }) ? folders : (folders + [created])
-            selectedGoogleDriveFolderID = created.id
+            let children = try await googleDrive.listChildFolders(in: parentID)
             googleDriveStatusIsError = false
-            googleDriveStatusMessage = "Selected Drive folder “\(created.name)”."
+            return children
         } catch {
             googleDriveStatusIsError = true
             googleDriveStatusMessage = error.localizedDescription
+            return []
+        }
+    }
+
+    public func searchGoogleDriveFolders(matching query: String) async -> [GoogleDriveFolder] {
+        guard googleDriveSignedIn else { return [] }
+        isLoadingGoogleDriveFolders = true
+        defer { isLoadingGoogleDriveFolders = false }
+        do {
+            let hits = try await googleDrive.searchFolders(matching: query)
+            googleDriveStatusIsError = false
+            return hits
+        } catch {
+            googleDriveStatusIsError = true
+            googleDriveStatusMessage = error.localizedDescription
+            return []
+        }
+    }
+
+    public func createGoogleDriveFolder(named name: String, inParentID parentID: String? = nil) async -> GoogleDriveFolder? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard googleDriveSignedIn, !trimmed.isEmpty else { return nil }
+        isLoadingGoogleDriveFolders = true
+        defer { isLoadingGoogleDriveFolders = false }
+        do {
+            let targetParent = parentID ?? selectedGoogleDriveFolderID
+            let apiParent = targetParent == GoogleDriveFolder.myDriveRoot.id ? nil : targetParent
+            let created = try await googleDrive.findOrCreateFolder(named: trimmed, parentID: apiParent)
+            selectGoogleDriveFolder(created)
+            googleDriveStatusIsError = false
+            googleDriveStatusMessage = "Created & selected Drive folder “\(created.name)”."
+            return created
+        } catch {
+            googleDriveStatusIsError = true
+            googleDriveStatusMessage = error.localizedDescription
+            return nil
         }
     }
 
@@ -2602,7 +2651,9 @@ public final class PrinterStore {
             }
 
             lastGoogleDriveUploadLink = uploaded.first?.webViewLink
-            let folderName = googleDriveFolders.first(where: { $0.id == (folderID ?? GoogleDriveFolder.myDriveRoot.id) })?.name ?? "Google Drive"
+            let folderName = selectedGoogleDriveFolderName.isEmpty
+                ? (googleDriveFolders.first(where: { $0.id == (folderID ?? GoogleDriveFolder.myDriveRoot.id) })?.name ?? "Google Drive")
+                : selectedGoogleDriveFolderName
             googleDriveStatusIsError = false
             if uploaded.count == 1, let first = uploaded.first {
                 googleDriveStatusMessage = "Uploaded \(first.name) to \(folderName)."

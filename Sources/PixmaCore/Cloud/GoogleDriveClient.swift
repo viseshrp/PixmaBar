@@ -59,28 +59,43 @@ public struct GoogleDriveTokenBundle: Sendable, Codable, Hashable {
     public var refreshToken: String?
     public var expiresAt: Date
     public var accountEmail: String?
+    public var grantedScopes: [String]?
 
-    public init(accessToken: String, refreshToken: String?, expiresAt: Date, accountEmail: String? = nil) {
+    public init(
+        accessToken: String,
+        refreshToken: String?,
+        expiresAt: Date,
+        accountEmail: String? = nil,
+        grantedScopes: [String]? = nil
+    ) {
         self.accessToken = accessToken
         self.refreshToken = refreshToken
         self.expiresAt = expiresAt
         self.accountEmail = accountEmail
+        self.grantedScopes = grantedScopes
     }
 
     public var isExpired: Bool {
         Date().addingTimeInterval(60) >= expiresAt
+    }
+
+    /// True when the token includes full `drive` scope, enabling uploads into any existing Drive folder.
+    public var hasFullDriveScope: Bool {
+        grantedScopes?.contains("https://www.googleapis.com/auth/drive") == true
     }
 }
 
 public struct GoogleDriveFolder: Identifiable, Sendable, Codable, Hashable {
     public let id: String
     public let name: String
+    public let parents: [String]?
 
-    public static let myDriveRoot = GoogleDriveFolder(id: "root", name: "My Drive (Root)")
+    public static let myDriveRoot = GoogleDriveFolder(id: "root", name: "My Drive", parents: nil)
 
-    public init(id: String, name: String) {
+    public init(id: String, name: String, parents: [String]? = nil) {
         self.id = id
         self.name = name
+        self.parents = parents
     }
 }
 
@@ -224,8 +239,7 @@ public enum GoogleDriveCredentialStore {
 
 public actor GoogleDriveClient {
     public static let oauthScopes: [String] = [
-        "https://www.googleapis.com/auth/drive.file",
-        "https://www.googleapis.com/auth/drive.metadata.readonly",
+        "https://www.googleapis.com/auth/drive",
         "https://www.googleapis.com/auth/userinfo.email",
     ]
 
@@ -417,7 +431,8 @@ public actor GoogleDriveClient {
         let refreshed = try await postTokenRequest(
             params: params,
             existingRefreshToken: refreshToken,
-            existingEmail: existing.accountEmail
+            existingEmail: existing.accountEmail,
+            existingScopes: existing.grantedScopes
         )
         _ = store.saveTokenBundle(refreshed)
         return refreshed
@@ -426,7 +441,8 @@ public actor GoogleDriveClient {
     private func postTokenRequest(
         params: [(String, String)],
         existingRefreshToken: String?,
-        existingEmail: String?
+        existingEmail: String?,
+        existingScopes: [String]? = nil
     ) async throws -> GoogleDriveTokenBundle {
         var req = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!)
         req.httpMethod = "POST"
@@ -444,6 +460,7 @@ public actor GoogleDriveClient {
             let access_token: String?
             let refresh_token: String?
             let expires_in: Double?
+            let scope: String?
             let error: String?
             let error_description: String?
         }
@@ -456,11 +473,15 @@ public actor GoogleDriveClient {
         }
 
         let expiresIn = decoded?.expires_in ?? 3600
+        let parsedScopes = decoded?.scope?
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
         return GoogleDriveTokenBundle(
             accessToken: access,
             refreshToken: decoded?.refresh_token ?? existingRefreshToken,
             expiresAt: Date().addingTimeInterval(expiresIn),
-            accountEmail: existingEmail
+            accountEmail: existingEmail,
+            grantedScopes: (parsedScopes?.isEmpty == false) ? parsedScopes : existingScopes
         )
     }
 
@@ -501,14 +522,62 @@ public actor GoogleDriveClient {
         }
     }
 
-    private func fetchFolders(accessToken: String) async throws -> [GoogleDriveFolder] {
+    /// Lists immediate child folders inside `parentID` (use `"root"` for My Drive root).
+    public func listChildFolders(in parentID: String) async throws -> [GoogleDriveFolder] {
+        let token = try await validAccessToken()
+        do {
+            return try await queryFolders(
+                query: "mimeType='application/vnd.google-apps.folder' and '\(Self.escapeDriveQuery(parentID))' in parents and trashed=false",
+                orderBy: "name",
+                pageSize: 100,
+                accessToken: token
+            )
+        } catch GoogleDriveError.apiError(401, _) {
+            let fresh = try await validAccessToken(forceRefresh: true)
+            return try await queryFolders(
+                query: "mimeType='application/vnd.google-apps.folder' and '\(Self.escapeDriveQuery(parentID))' in parents and trashed=false",
+                orderBy: "name",
+                pageSize: 100,
+                accessToken: fresh
+            )
+        }
+    }
+
+    /// Searches all non-trashed folders across Google Drive matching `searchText`.
+    public func searchFolders(matching searchText: String) async throws -> [GoogleDriveFolder] {
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return try await listChildFolders(in: "root") }
+        let escaped = Self.escapeDriveQuery(trimmed)
+        let q = "mimeType='application/vnd.google-apps.folder' and name contains '\(escaped)' and trashed=false"
+        let token = try await validAccessToken()
+        do {
+            return try await queryFolders(query: q, orderBy: "modifiedTime desc,name", pageSize: 50, accessToken: token)
+        } catch GoogleDriveError.apiError(401, _) {
+            let fresh = try await validAccessToken(forceRefresh: true)
+            return try await queryFolders(query: q, orderBy: "modifiedTime desc,name", pageSize: 50, accessToken: fresh)
+        }
+    }
+
+    private static func escapeDriveQuery(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+    }
+
+    private func queryFolders(
+        query: String,
+        orderBy: String,
+        pageSize: Int,
+        accessToken: String
+    ) async throws -> [GoogleDriveFolder] {
         var comps = URLComponents(string: "https://www.googleapis.com/drive/v3/files")!
         comps.queryItems = [
-            URLQueryItem(name: "q", value: "mimeType='application/vnd.google-apps.folder' and trashed=false"),
-            URLQueryItem(name: "fields", value: "files(id,name)"),
-            URLQueryItem(name: "orderBy", value: "modifiedTime desc,name"),
-            URLQueryItem(name: "pageSize", value: "60"),
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "fields", value: "files(id,name,parents)"),
+            URLQueryItem(name: "orderBy", value: orderBy),
+            URLQueryItem(name: "pageSize", value: "\(pageSize)"),
             URLQueryItem(name: "spaces", value: "drive"),
+            URLQueryItem(name: "includeItemsFromAllDrives", value: "true"),
+            URLQueryItem(name: "supportsAllDrives", value: "true"),
         ]
         var req = URLRequest(url: comps.url!)
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
@@ -520,7 +589,16 @@ public actor GoogleDriveClient {
         }
 
         struct FilesList: Decodable { let files: [GoogleDriveFolder]? }
-        let remote = (try? JSONDecoder().decode(FilesList.self, from: data).files) ?? []
+        return (try? JSONDecoder().decode(FilesList.self, from: data).files) ?? []
+    }
+
+    private func fetchFolders(accessToken: String) async throws -> [GoogleDriveFolder] {
+        let remote = try await queryFolders(
+            query: "mimeType='application/vnd.google-apps.folder' and trashed=false",
+            orderBy: "modifiedTime desc,name",
+            pageSize: 60,
+            accessToken: accessToken
+        )
 
         // Keep My Drive root first, followed by PixmaBar Scans (if it exists), then recent folders
         var ordered: [GoogleDriveFolder] = [.myDriveRoot]
@@ -575,7 +653,7 @@ public actor GoogleDriveClient {
         }
 
         // Create folder
-        var createReq = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files?fields=id,name")!)
+        var createReq = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files?fields=id,name,parents&supportsAllDrives=true")!)
         createReq.httpMethod = "POST"
         createReq.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         createReq.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
@@ -637,7 +715,7 @@ public actor GoogleDriveClient {
     ) async throws -> GoogleDriveUploadResult {
         // Step 1: Initiate resumable upload session
         var initReq = URLRequest(
-            url: URL(string: "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,webViewLink,size")!
+            url: URL(string: "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,mimeType,webViewLink,size")!
         )
         initReq.httpMethod = "POST"
         initReq.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
