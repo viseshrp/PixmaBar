@@ -9,7 +9,8 @@ import PixmaCore
 /// and PDF/JPEG/PNG/TIFF export.
 public struct ScanStudioView: View {
     @Bindable public var store: PrinterStore
-    @State private var exportFormat: ScanExportFormat = .pdf
+    @AppStorage("pixmabar.scanExportFormat") private var exportFormatRaw: String = ScanExportFormat.pdf.rawValue
+    @AppStorage("pixmabar.scanStitchSingleDoc") private var stitchAsSingleDocument: Bool = true
     @State private var exportBanner: String?
     @State private var isCropping: Bool = false
     @State private var isAutoCropping: Bool = false
@@ -18,6 +19,17 @@ public struct ScanStudioView: View {
     @State private var panDragStart: CGSize? = nil
     @State private var lastCanvasFittedRect: CGRect = .zero
     @State private var lastCanvasViewportSize: CGSize = .zero
+
+    private var exportFormat: ScanExportFormat {
+        ScanExportFormat(rawValue: exportFormatRaw) ?? .pdf
+    }
+
+    private var exportFormatBinding: Binding<ScanExportFormat> {
+        Binding(
+            get: { ScanExportFormat(rawValue: exportFormatRaw) ?? .pdf },
+            set: { exportFormatRaw = $0.rawValue }
+        )
+    }
 
     public init(store: PrinterStore) {
         self.store = store
@@ -249,6 +261,9 @@ public struct ScanStudioView: View {
                                     withAnimation(.easeOut(duration: 0.14)) {
                                         resetZoom()
                                     }
+                                },
+                                onSaveAs: {
+                                    saveScannedDocument()
                                 }
                             )
                         )
@@ -636,6 +651,12 @@ public struct ScanStudioView: View {
         } label: { Label("Print", systemImage: "printer") }
 
         Button {
+            saveScannedDocument()
+        } label: { Label("Save As…", systemImage: "square.and.arrow.down") }
+            .buttonStyle(.borderedProminent)
+            .help("Save scanned document (⌘S)")
+
+        Button {
             openImageImportPanel()
         } label: { Image(systemName: "photo.badge.plus") }
             .help("Import another image into this scan batch")
@@ -860,6 +881,35 @@ public struct ScanStudioView: View {
                         }
 
                         if store.scannedPages.count > 1 {
+                            HStack(spacing: 6) {
+                                Text("Page Order")
+                                    .font(.system(size: 11.5))
+                                Spacer(minLength: 4)
+                                Button {
+                                    store.moveScannedPage(id: page.id, direction: -1)
+                                } label: {
+                                    Image(systemName: "chevron.left")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(page.pageNumber <= 1)
+                                .help("Move page earlier in document")
+
+                                Text("\(page.pageNumber) / \(store.scannedPages.count)")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+
+                                Button {
+                                    store.moveScannedPage(id: page.id, direction: 1)
+                                } label: {
+                                    Image(systemName: "chevron.right")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(page.pageNumber >= store.scannedPages.count)
+                                .help("Move page later in document")
+                            }
+
                             Button {
                                 store.applySelectedPageFilterToAllPages()
                             } label: {
@@ -955,16 +1005,30 @@ public struct ScanStudioView: View {
                             .foregroundStyle(.secondary)
 
                         LabeledControl("Format") {
-                            Picker("Format", selection: $exportFormat) {
+                            Picker("Format", selection: exportFormatBinding) {
                                 ForEach(ScanExportFormat.allCases) { f in
                                     Text(f.rawValue).tag(f)
                                 }
                             }
                         }
 
+                        Toggle(isOn: $stitchAsSingleDocument) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Stitch Pages as One Document")
+                                    .font(.system(size: 12, weight: .medium))
+                                Text(stitchModeDescription)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
                         HStack(spacing: 8) {
                             Button("Clear All", role: .destructive) {
                                 isCropping = false
+                                resetZoom()
                                 store.scannedPages.removeAll()
                                 store.selectedScannedPageID = nil
                             }
@@ -974,7 +1038,7 @@ public struct ScanStudioView: View {
                             Button {
                                 saveScannedDocument()
                             } label: {
-                                Text("Save As…")
+                                Label("Save As…", systemImage: "square.and.arrow.down")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
@@ -1066,18 +1130,78 @@ public struct ScanStudioView: View {
         }
     }
 
+    private var stitchModeDescription: String {
+        if exportFormat == .pdf {
+            return stitchAsSingleDocument
+                ? "Combines all scanned pages into one multi-page PDF."
+                : "Saves each page as its own numbered PDF file."
+        } else {
+            let ext = exportFormat.fileExtension.uppercased()
+            return stitchAsSingleDocument
+                ? "Stitches all pages vertically into one continuous \(ext) image."
+                : "Saves each page as a separate numbered \(ext) file."
+        }
+    }
+
     private func saveScannedDocument() {
+        guard !store.scannedPages.isEmpty else { return }
         let panel = NSSavePanel()
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd_HHmm"
-        panel.nameFieldStringValue = "Canon_MX490_Scan_\(formatter.string(from: Date())).\(exportFormat.fileExtension)"
-        if panel.runModal() == .OK, let url = panel.url {
+        let currentFmt = exportFormat
+        panel.nameFieldStringValue = "Canon_MX490_Scan_\(formatter.string(from: Date())).\(currentFmt.fileExtension)"
+        panel.allowedContentTypes = [Self.utType(for: currentFmt)]
+        panel.canCreateDirectories = true
+
+        let accessory = SaveExportAccessoryController(
+            panel: panel,
+            pageCount: store.scannedPages.count,
+            initialFormat: currentFmt,
+            initialStitch: stitchAsSingleDocument,
+            onFormatChanged: { newFmt in
+                exportFormatRaw = newFmt.rawValue
+            },
+            onStitchChanged: { newStitch in
+                stitchAsSingleDocument = newStitch
+            }
+        )
+        panel.accessoryView = accessory.view
+
+        let response = withExtendedLifetime(accessory) {
+            panel.runModal()
+        }
+        if response == .OK, let url = panel.url {
+            let chosenFormat = exportFormat
+            let chosenStitch = stitchAsSingleDocument
             do {
-                try ScanImageProcessor.exportPages(store.scannedPages, format: exportFormat, to: url)
-                exportBanner = "Saved \(url.lastPathComponent)."
+                try ScanImageProcessor.exportPages(
+                    store.scannedPages,
+                    format: chosenFormat,
+                    stitchAsSingleDocument: chosenStitch,
+                    to: url
+                )
+                let n = store.scannedPages.count
+                if n > 1 && !chosenStitch {
+                    exportBanner = "Saved \(n) separate \(chosenFormat.fileExtension.uppercased()) files in \(url.deletingLastPathComponent().lastPathComponent)."
+                } else if n > 1 && chosenFormat != .pdf {
+                    exportBanner = "Saved stitched \(n)-page image as \(url.lastPathComponent)."
+                } else if n > 1 {
+                    exportBanner = "Saved \(n)-page PDF as \(url.lastPathComponent)."
+                } else {
+                    exportBanner = "Saved \(url.lastPathComponent)."
+                }
             } catch {
                 exportBanner = "Export failed: \(error.localizedDescription)"
             }
+        }
+    }
+
+    private static func utType(for format: ScanExportFormat) -> UTType {
+        switch format {
+        case .pdf: return .pdf
+        case .jpeg: return .jpeg
+        case .png: return .png
+        case .tiff: return .tiff
         }
     }
 }
@@ -1287,6 +1411,7 @@ private struct ScanCanvasEventMonitor: NSViewRepresentable {
     var onZoomIn: () -> Void
     var onZoomOut: () -> Void
     var onZoomReset: () -> Void
+    var onSaveAs: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -1394,6 +1519,11 @@ private struct ScanCanvasEventMonitor: NSViewRepresentable {
                 let isCommandOnly = mods.contains(.command) && !mods.contains(.control) && !mods.contains(.option)
                 let isBareKey = mods.subtracting([.shift, .numericPad]).isEmpty && !isEditingText
 
+                if isCommandOnly && (chars == "s" || chars == "S") {
+                    parent.onSaveAs()
+                    return nil
+                }
+
                 if isCommandOnly || isBareKey {
                     switch chars {
                     case "+", "=":
@@ -1415,5 +1545,111 @@ private struct ScanCanvasEventMonitor: NSViewRepresentable {
                 return event
             }
         }
+    }
+}
+
+// MARK: - Native NSSavePanel Format & Stitch Accessory View
+
+@MainActor
+private final class SaveExportAccessoryController: NSObject {
+    let view: NSView
+    private weak var panel: NSSavePanel?
+    private let pageCount: Int
+    private let formatPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let stitchCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private let onFormatChanged: (ScanExportFormat) -> Void
+    private let onStitchChanged: (Bool) -> Void
+    private var selectedFormat: ScanExportFormat
+
+    init(
+        panel: NSSavePanel,
+        pageCount: Int,
+        initialFormat: ScanExportFormat,
+        initialStitch: Bool,
+        onFormatChanged: @escaping (ScanExportFormat) -> Void,
+        onStitchChanged: @escaping (Bool) -> Void
+    ) {
+        self.panel = panel
+        self.pageCount = pageCount
+        self.selectedFormat = initialFormat
+        self.onFormatChanged = onFormatChanged
+        self.onStitchChanged = onStitchChanged
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: pageCount > 1 ? 66 : 38))
+        self.view = container
+        super.init()
+
+        let formatLabel = NSTextField(labelWithString: "Format:")
+        formatLabel.font = .systemFont(ofSize: 12.5)
+        formatLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        for fmt in ScanExportFormat.allCases {
+            formatPopup.addItem(withTitle: fmt.rawValue)
+        }
+        formatPopup.selectItem(withTitle: initialFormat.rawValue)
+        formatPopup.target = self
+        formatPopup.action = #selector(formatDidChange)
+        formatPopup.translatesAutoresizingMaskIntoConstraints = false
+
+        container.addSubview(formatLabel)
+        container.addSubview(formatPopup)
+
+        var constraints: [NSLayoutConstraint] = [
+            formatLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+            formatLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
+            formatPopup.leadingAnchor.constraint(equalTo: formatLabel.trailingAnchor, constant: 8),
+            formatPopup.centerYAnchor.constraint(equalTo: formatLabel.centerYAnchor),
+            formatPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 180),
+        ]
+
+        if pageCount > 1 {
+            stitchCheckbox.state = initialStitch ? .on : .off
+            stitchCheckbox.target = self
+            stitchCheckbox.action = #selector(stitchDidChange)
+            stitchCheckbox.translatesAutoresizingMaskIntoConstraints = false
+            updateStitchTitle()
+            container.addSubview(stitchCheckbox)
+            constraints += [
+                stitchCheckbox.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+                stitchCheckbox.topAnchor.constraint(equalTo: formatLabel.bottomAnchor, constant: 10),
+            ]
+        }
+
+        NSLayoutConstraint.activate(constraints)
+    }
+
+    private func updateStitchTitle() {
+        if selectedFormat == .pdf {
+            stitchCheckbox.title = "Stitch \(pageCount) pages into one multi-page PDF"
+        } else {
+            stitchCheckbox.title = "Stitch \(pageCount) pages vertically into one \(selectedFormat.fileExtension.uppercased()) image"
+        }
+    }
+
+    @objc private func formatDidChange() {
+        guard let title = formatPopup.selectedItem?.title,
+              let fmt = ScanExportFormat(rawValue: title) else { return }
+        selectedFormat = fmt
+        onFormatChanged(fmt)
+        updateStitchTitle()
+
+        if let panel {
+            let utType: UTType = switch fmt {
+            case .pdf: .pdf
+            case .jpeg: .jpeg
+            case .png: .png
+            case .tiff: .tiff
+            }
+            panel.allowedContentTypes = [utType]
+            let current = panel.nameFieldStringValue
+            let base = (current as NSString).deletingPathExtension
+            if !base.isEmpty {
+                panel.nameFieldStringValue = "\(base).\(fmt.fileExtension)"
+            }
+        }
+    }
+
+    @objc private func stitchDidChange() {
+        onStitchChanged(stitchCheckbox.state == .on)
     }
 }

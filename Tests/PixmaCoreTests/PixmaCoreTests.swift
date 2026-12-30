@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import ImageIO
+import PDFKit
 import UniformTypeIdentifiers
 import Testing
 @testable import PixmaCore
@@ -838,5 +839,48 @@ struct ScanImageProcessorTests {
         #expect(z.scale == 2.0)
         #expect(z.pan.width < 0)  // Shift image left so right-edge anchor stays under cursor
         #expect(z.pan.height > 0) // Shift image down so top-edge anchor stays under cursor
+    }
+
+    @Test("Multi-page stitching exports single multi-page PDF, stitched vertical image, or separate files")
+    func testMultiPageStitchingAndExport() throws {
+        let jpeg1 = try Self.makeSyntheticDocumentJPEG(width: 120, height: 160)
+        let jpeg2 = try Self.makeSyntheticDocumentJPEG(width: 160, height: 200)
+        let pages = [
+            ScannedPage(pageNumber: 1, rawJPEGData: jpeg1, dpi: 300, postColorMode: .documentBW, filterIntensity: 3),
+            ScannedPage(pageNumber: 2, rawJPEGData: jpeg2, dpi: 300, postColorMode: .documentColor, filterIntensity: 3),
+        ]
+
+        // 1. Direct vertical stitch dimensions
+        let stitched = ScanImageProcessor.stitchPagesVertically(pages, spacingPx: 10)
+        #expect(stitched?.width == 160)
+        #expect(stitched?.height == 370)
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pixmabar_stitch_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 2. Stitched single PNG
+        let stitchedPNG = tmpDir.appendingPathComponent("stitched.png")
+        try ScanImageProcessor.exportPages(pages, format: .png, stitchAsSingleDocument: true, to: stitchedPNG)
+        let src = CGImageSourceCreateWithURL(stitchedPNG as CFURL, nil)
+        let img = src.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+        #expect(img?.width == 160)
+        #expect(img?.height == 360)
+
+        // 3. Separate PNG files
+        let splitPNG = tmpDir.appendingPathComponent("split.png")
+        try ScanImageProcessor.exportPages(pages, format: .png, stitchAsSingleDocument: false, to: splitPNG)
+        #expect(FileManager.default.fileExists(atPath: tmpDir.appendingPathComponent("split-1.png").path))
+        #expect(FileManager.default.fileExists(atPath: tmpDir.appendingPathComponent("split-2.png").path))
+
+        // 4. Stitched multi-page PDF vs split PDFs
+        let singlePDF = tmpDir.appendingPathComponent("combined.pdf")
+        try ScanImageProcessor.exportPages(pages, format: .pdf, stitchAsSingleDocument: true, to: singlePDF)
+        #expect(PDFDocument(url: singlePDF)?.pageCount == 2)
+
+        let splitPDF = tmpDir.appendingPathComponent("parts.pdf")
+        try ScanImageProcessor.exportPages(pages, format: .pdf, stitchAsSingleDocument: false, to: splitPDF)
+        #expect(PDFDocument(url: tmpDir.appendingPathComponent("parts-1.pdf"))?.pageCount == 1)
+        #expect(PDFDocument(url: tmpDir.appendingPathComponent("parts-2.pdf"))?.pageCount == 1)
     }
 }

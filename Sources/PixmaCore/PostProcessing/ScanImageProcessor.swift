@@ -455,29 +455,69 @@ public enum ScanImageProcessor {
         return str as NSString
     }
 
-    // MARK: - Multi-Page Export
+    // MARK: - Multi-Page Stitching & Export
+
+    /// Vertically stitches multiple processed pages into one continuous high-resolution `CGImage`
+    /// on a crisp white canvas (centering narrower pages without distorting aspect ratios).
+    public static func stitchPagesVertically(
+        _ pages: [ScannedPage],
+        spacingPx: Int = 0
+    ) -> CGImage? {
+        let rendered = pages.compactMap { renderProcessedCGImage(for: $0) }
+        guard !rendered.isEmpty else { return nil }
+        if rendered.count == 1 { return rendered[0] }
+
+        let gap = max(0, spacingPx)
+        let maxWidth = rendered.map(\.width).max() ?? 0
+        let totalHeight = rendered.reduce(0) { $0 + $1.height } + gap * (rendered.count - 1)
+        guard maxWidth > 0, totalHeight > 0 else { return nil }
+
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: maxWidth,
+            height: totalHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: maxWidth * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: maxWidth, height: totalHeight))
+
+        // CoreGraphics origin is bottom-left: draw page 1 at the top, descending to y = 0.
+        var cursorY = totalHeight
+        for img in rendered {
+            cursorY -= img.height
+            let xOffset = (maxWidth - img.width) / 2
+            ctx.draw(img, in: CGRect(x: xOffset, y: cursorY, width: img.width, height: img.height))
+            cursorY -= gap
+        }
+        return ctx.makeImage()
+    }
 
     public static func exportPages(
         _ pages: [ScannedPage],
         format: ScanExportFormat,
+        stitchAsSingleDocument: Bool = true,
         to destinationURL: URL
     ) throws {
         guard !pages.isEmpty else { return }
 
         switch format {
         case .pdf:
-            let pdfDoc = PDFDocument()
-            for (idx, page) in pages.enumerated() {
-                guard let cg = renderProcessedCGImage(for: page) else { continue }
-                let widthPt = CGFloat(cg.width) / CGFloat(max(72, page.dpi)) * 72.0
-                let heightPt = CGFloat(cg.height) / CGFloat(max(72, page.dpi)) * 72.0
-                let nsImg = NSImage(cgImage: cg, size: NSSize(width: widthPt, height: heightPt))
-                if let pdfPage = PDFPage(image: nsImg) {
-                    pdfDoc.insert(pdfPage, at: idx)
+            if stitchAsSingleDocument || pages.count == 1 {
+                try writePDF(pages: pages, to: destinationURL)
+            } else {
+                let base = destinationURL.deletingPathExtension().lastPathComponent
+                let dir = destinationURL.deletingLastPathComponent()
+                for (i, page) in pages.enumerated() {
+                    let target = dir.appendingPathComponent("\(base)-\(i + 1).pdf")
+                    try writePDF(pages: [page], to: target)
                 }
-            }
-            guard pdfDoc.write(to: destinationURL) else {
-                throw RasterizerError.failedToLoadDocument("Could not write PDF to \(destinationURL.path)")
             }
 
         case .jpeg, .png, .tiff:
@@ -490,8 +530,14 @@ public enum ScanImageProcessor {
             if pages.count == 1 {
                 guard let cg = renderProcessedCGImage(for: pages[0]) else { return }
                 try writeSingleImage(cg, dpi: pages[0].dpi, type: utType, to: destinationURL)
+            } else if stitchAsSingleDocument {
+                guard let stitched = stitchPagesVertically(pages) else {
+                    throw RasterizerError.failedToLoadDocument("Could not stitch \(pages.count) pages into a single image")
+                }
+                let dpi = pages.map(\.dpi).max() ?? 300
+                try writeSingleImage(stitched, dpi: dpi, type: utType, to: destinationURL)
             } else {
-                // Multi-page image export: write numbered siblings next to chosen base path
+                // Separate image files: write numbered siblings next to chosen base path
                 let base = destinationURL.deletingPathExtension().lastPathComponent
                 let dir = destinationURL.deletingLastPathComponent()
                 let ext = format.fileExtension
@@ -501,6 +547,22 @@ public enum ScanImageProcessor {
                     try writeSingleImage(cg, dpi: page.dpi, type: utType, to: target)
                 }
             }
+        }
+    }
+
+    private static func writePDF(pages: [ScannedPage], to destinationURL: URL) throws {
+        let pdfDoc = PDFDocument()
+        for (idx, page) in pages.enumerated() {
+            guard let cg = renderProcessedCGImage(for: page) else { continue }
+            let widthPt = CGFloat(cg.width) / CGFloat(max(72, page.dpi)) * 72.0
+            let heightPt = CGFloat(cg.height) / CGFloat(max(72, page.dpi)) * 72.0
+            let nsImg = NSImage(cgImage: cg, size: NSSize(width: widthPt, height: heightPt))
+            if let pdfPage = PDFPage(image: nsImg) {
+                pdfDoc.insert(pdfPage, at: idx)
+            }
+        }
+        guard pdfDoc.write(to: destinationURL) else {
+            throw RasterizerError.failedToLoadDocument("Could not write PDF to \(destinationURL.path)")
         }
     }
 

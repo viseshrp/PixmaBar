@@ -1963,6 +1963,16 @@ public final class PrinterStore {
         scanProgressMessage = "Imported \(url.lastPathComponent) as Page \(page.pageNumber)."
     }
 
+    public func moveScannedPage(id: UUID, direction: Int) {
+        guard let idx = scannedPages.firstIndex(where: { $0.id == id }) else { return }
+        let dest = idx + direction
+        guard scannedPages.indices.contains(dest) else { return }
+        scannedPages.swapAt(idx, dest)
+        for i in scannedPages.indices {
+            scannedPages[i].pageNumber = i + 1
+        }
+    }
+
     public func deleteScannedPage(id: UUID) {
         scannedPages.removeAll { $0.id == id }
         for i in scannedPages.indices {
