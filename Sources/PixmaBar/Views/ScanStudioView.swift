@@ -8,10 +8,18 @@ import PixmaCore
 /// drag-handle & Vision auto-cropping, fine straighten & sharpness sliders, multi-page filmstrip,
 /// and PDF/JPEG/PNG/TIFF export.
 public struct ScanStudioView: View {
+    private enum ScanInspectorTab: String, CaseIterable, Identifiable {
+        case scan = "New Scan"
+        case page = "Page"
+        case export = "Export"
+        var id: String { rawValue }
+    }
+
     @Bindable public var store: PrinterStore
     @AppStorage("pixmabar.scanExportFormat") private var exportFormatRaw: String = ScanExportFormat.pdf.rawValue
     @AppStorage("pixmabar.scanStitchSingleDoc") private var stitchAsSingleDocument: Bool = true
     @AppStorage("pixmabar.scanExportScale") private var exportScaleRaw: Int = ScanExportScale.percent100.rawValue
+    @State private var inspectorTab: ScanInspectorTab = .scan
     @State private var exportBanner: String?
     @State private var isCropping: Bool = false
     @State private var isAutoCropping: Bool = false
@@ -83,16 +91,13 @@ public struct ScanStudioView: View {
                     canvasAndFilmstrip
                         .frame(
                             minWidth: 340,
-                            idealWidth: max(380, geo.size.width - 330),
+                            idealWidth: max(380, geo.size.width - 335),
                             maxWidth: .infinity,
                             maxHeight: .infinity
                         )
 
-                    ScrollView {
-                        controlsContent
-                            .padding(16)
-                    }
-                    .frame(minWidth: 280, idealWidth: 320, maxWidth: 390, maxHeight: .infinity)
+                    inspectorSidebar(pinnedScroll: true)
+                        .frame(minWidth: 290, idealWidth: 325, maxWidth: 400, maxHeight: .infinity)
                 }
             } else {
                 ScrollView {
@@ -100,10 +105,21 @@ public struct ScanStudioView: View {
                         canvasAndFilmstrip
                             .frame(height: max(380, min(520, geo.size.height * 0.58)))
                         Divider()
-                        controlsContent
-                            .padding(16)
+                        inspectorSidebar(pinnedScroll: false)
                     }
                 }
+            }
+        }
+        .onAppear {
+            if !store.scannedPages.isEmpty && inspectorTab == .scan {
+                inspectorTab = .page
+            }
+        }
+        .onChange(of: store.scannedPages.count) { oldCount, newCount in
+            if oldCount == 0 && newCount > 0 {
+                inspectorTab = .page
+            } else if newCount == 0 {
+                inspectorTab = .scan
             }
         }
         .onChange(of: store.selectedScannedPageID) { _, _ in
@@ -803,13 +819,74 @@ public struct ScanStudioView: View {
             .help("Import another image into this scan batch")
     }
 
-    // MARK: - Right: Scan Settings, CoreImage Adjustments & Export
+    // MARK: - Right: Organized 3-Tab Inspector (New Scan | Page N | Export)
 
-    private var controlsContent: some View {
-        VStack(alignment: .leading, spacing: 14) {
+    @ViewBuilder
+    private func inspectorSidebar(pinnedScroll: Bool) -> some View {
+        VStack(spacing: 0) {
+            // Pinned Inspector Mode Switcher — cleanly separates future-scan defaults, current-page edits, and export
+            Picker("Inspector", selection: $inspectorTab) {
+                Text("New Scan").tag(ScanInspectorTab.scan)
+                Text(selectedPage.map { "Page \($0.pageNumber)" } ?? "Page").tag(ScanInspectorTab.page)
+                Text(store.scannedPages.isEmpty ? "Export" : "Export (\(store.scannedPages.count))").tag(ScanInspectorTab.export)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
+
+            Divider()
+
+            if pinnedScroll {
+                ScrollView {
+                    activeInspectorTabContent
+                        .padding(14)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                activeInspectorTabContent
+                    .padding(14)
+            }
+
+            Divider()
+
+            inspectorActionFooter
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+        }
+    }
+
+    @ViewBuilder
+    private var activeInspectorTabContent: some View {
+        switch inspectorTab {
+        case .scan:
+            newScanTabContent
+        case .page:
+            selectedPageTabContent
+        case .export:
+            exportTabContent
+        }
+    }
+
+    // MARK: Tab 1 — New Scan (Scanner Defaults for Upcoming Scans Only)
+
+    private var newScanTabContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Text("Applies to upcoming scans — existing pages stay unchanged.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 4)
+
             GlassCard(padding: 14) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("SCANNER SETTINGS")
+                VStack(alignment: .leading, spacing: 11) {
+                    Text("HARDWARE & PAPER")
                         .font(.system(size: 10.5, weight: .bold))
                         .tracking(0.7)
                         .foregroundStyle(.secondary)
@@ -850,6 +927,28 @@ public struct ScanStudioView: View {
                         }
                     }
 
+                    LabeledControl("Content Type") {
+                        Picker("Content Type", selection: $store.scanSettings.contentType) {
+                            ForEach(ScanContentType.allCases) { ct in
+                                Text(ct.displayName).tag(ct)
+                            }
+                        }
+                    }
+
+                    let px = store.scanSettings.estimatedPixels
+                    Text("Next scan: \(px.width) × \(px.height) px @ \(store.scanSettings.dpi.rawValue) DPI")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            GlassCard(padding: 14) {
+                VStack(alignment: .leading, spacing: 11) {
+                    Text("DEFAULT ENHANCEMENTS")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .tracking(0.7)
+                        .foregroundStyle(.secondary)
+
                     LabeledControl("Default Filter") {
                         Picker("Default Filter", selection: $store.scanSettings.postColorMode) {
                             ForEach(ScanPostColorMode.allCases) { m in
@@ -860,239 +959,29 @@ public struct ScanStudioView: View {
                     }
 
                     HStack(spacing: 8) {
-                        Text("Intensity")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Default Tone")
+                                .font(.system(size: 11.5))
+                            Text(Self.intensityLabel(store.scanSettings.filterIntensity))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
                         Spacer(minLength: 4)
                         IntensitySwatchStrip(
                             selection: $store.scanSettings.filterIntensity,
-                            swatchSize: 20,
+                            swatchSize: 22,
                             spacing: 6
                         )
                     }
 
                     Toggle(isOn: $store.scanSettings.autoCropOnScan) {
-                        Text("Auto-Crop Page Edges")
+                        Text("Auto-Crop Page Edges on Scan")
                             .font(.system(size: 12))
                             .fixedSize(horizontal: false, vertical: true)
                     }
-
-                    LabeledControl("Content Type") {
-                        Picker("Content Type", selection: $store.scanSettings.contentType) {
-                            ForEach(ScanContentType.allCases) { ct in
-                                Text(ct.displayName).tag(ct)
-                            }
-                        }
-                    }
                 }
             }
 
-            // Live CoreImage Adjustments for currently selected scanned page
-            if let page = selectedPage {
-                GlassCard(padding: 14) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("PAGE \(page.pageNumber) ENHANCEMENT")
-                                .font(.system(size: 10.5, weight: .bold))
-                                .tracking(0.7)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Button("Reset") {
-                                isCropping = false
-                                store.updateSelectedScannedPage { $0.resetEnhancements() }
-                            }
-                            .buttonStyle(.link)
-                            .font(.system(size: 11))
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
-
-                        LabeledControl("Filter") {
-                            Picker("Filter", selection: Binding(
-                                get: { page.postColorMode },
-                                set: { v in store.updateSelectedScannedPage { $0.postColorMode = v } }
-                            )) {
-                                ForEach(ScanPostColorMode.allCases) { m in
-                                    Text(m.shortLabel).tag(m)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                        }
-
-                        HStack(spacing: 8) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("Tone Level")
-                                    .font(.system(size: 11.5))
-                                Text(Self.intensityLabel(page.filterIntensity))
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 4)
-                            IntensitySwatchStrip(
-                                selection: Binding(
-                                    get: { page.filterIntensity },
-                                    set: { v in store.updateSelectedScannedPage { $0.filterIntensity = v } }
-                                ),
-                                swatchSize: 22,
-                                spacing: 6
-                            )
-                        }
-
-                        // Crop Quick Controls
-                        HStack(spacing: 6) {
-                            Text("Crop")
-                                .font(.system(size: 11.5))
-                            Spacer(minLength: 4)
-                            Button(isCropping ? "Done" : "Edit") {
-                                withAnimation(.easeInOut(duration: 0.16)) {
-                                    isCropping.toggle()
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-
-                            Button(isAutoCropping ? "…" : "Auto") {
-                                isAutoCropping = true
-                                Task {
-                                    _ = await store.autoCropSelectedScannedPage()
-                                    isAutoCropping = false
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            .disabled(isAutoCropping)
-
-                            if !page.cropRect.isFullImage {
-                                Button("Full") {
-                                    store.updateSelectedScannedPage { $0.cropRect = .full }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-                        }
-
-                        // Page Scale (shrinks scan centered on white page margins)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text("Page Scale").font(.system(size: 11.5))
-                                Spacer()
-                                Text("\(Int((page.contentScale * 100).rounded()))%")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                if page.contentScale < 0.999 {
-                                    Button("100%") {
-                                        store.updateSelectedScannedPage { $0.contentScale = 1.0 }
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                                }
-                            }
-                            Slider(value: Binding(
-                                get: { page.contentScale },
-                                set: { v in store.updateSelectedScannedPage { $0.contentScale = v } }
-                            ), in: 0.25...1.0, step: 0.05)
-                            if page.contentScale < 0.999 {
-                                Text("Centered on white page with margins")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        Divider()
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack {
-                                Text("Brightness").font(.system(size: 11.5))
-                                Spacer()
-                                Text(String(format: "%+.2f", page.brightness)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-                            }
-                            Slider(value: Binding(
-                                get: { page.brightness },
-                                set: { v in store.updateSelectedScannedPage { $0.brightness = v } }
-                            ), in: -0.35...0.35)
-                        }
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack {
-                                Text("Contrast").font(.system(size: 11.5))
-                                Spacer()
-                                Text(String(format: "%.2fx", page.contrast)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-                            }
-                            Slider(value: Binding(
-                                get: { page.contrast },
-                                set: { v in store.updateSelectedScannedPage { $0.contrast = v } }
-                            ), in: 0.6...1.8)
-                        }
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack {
-                                Text("Sharpness").font(.system(size: 11.5))
-                                Spacer()
-                                Text(String(format: "%.2f", page.sharpness)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-                            }
-                            Slider(value: Binding(
-                                get: { page.sharpness },
-                                set: { v in store.updateSelectedScannedPage { $0.sharpness = v } }
-                            ), in: 0.0...1.5)
-                        }
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack {
-                                Text("Straighten").font(.system(size: 11.5))
-                                Spacer()
-                                Text(String(format: "%+.1f°", page.straightenDegrees)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-                            }
-                            Slider(value: Binding(
-                                get: { page.straightenDegrees },
-                                set: { v in store.updateSelectedScannedPage { $0.straightenDegrees = v } }
-                            ), in: -15.0...15.0)
-                        }
-
-                        if store.scannedPages.count > 1 {
-                            HStack(spacing: 6) {
-                                Text("Page Order")
-                                    .font(.system(size: 11.5))
-                                Spacer(minLength: 4)
-                                Button {
-                                    store.moveScannedPage(id: page.id, direction: -1)
-                                } label: {
-                                    Image(systemName: "chevron.left")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                                .disabled(page.pageNumber <= 1)
-                                .help("Move page earlier in document")
-
-                                Text("\(page.pageNumber) / \(store.scannedPages.count)")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-
-                                Button {
-                                    store.moveScannedPage(id: page.id, direction: 1)
-                                } label: {
-                                    Image(systemName: "chevron.right")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                                .disabled(page.pageNumber >= store.scannedPages.count)
-                                .help("Move page later in document")
-                            }
-
-                            Button {
-                                store.applySelectedPageFilterToAllPages()
-                            } label: {
-                                Label("Apply Filter to All \(store.scannedPages.count) Pages", systemImage: "square.stack.3d.up")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .padding(.top, 2)
-                        }
-                    }
-                }
-            }
-
-            // ADVANCED SCAN CONTROLS (Hidden behind global Advanced Mode toggle!)
             if store.showAdvancedFeatures {
                 GlassCard(padding: 14) {
                     VStack(alignment: .leading, spacing: 10) {
@@ -1144,30 +1033,406 @@ public struct ScanStudioView: View {
                     }
                 }
             }
+        }
+    }
 
-            // Primary Scan Button
-            Button {
-                exportBanner = nil
-                Task { await store.startScan() }
-            } label: {
+    // MARK: Tab 2 — Current Page (Per-Page Edits Only)
+
+    @ViewBuilder
+    private var selectedPageTabContent: some View {
+        if let page = selectedPage {
+            let currentIndex = store.scannedPages.firstIndex(where: { $0.id == page.id }) ?? 0
+
+            VStack(alignment: .leading, spacing: 12) {
+                // Page Switcher & Reset Header
                 HStack(spacing: 6) {
-                    Image(systemName: "scanner.fill")
-                    Text(store.scanSettings.source == .adf ? "Scan from Feeder (ADF)" : "Scan Flatbed Page")
-                        .fontWeight(.semibold)
+                    if store.scannedPages.count > 1 {
+                        Button {
+                            if currentIndex > 0 {
+                                store.selectedScannedPageID = store.scannedPages[currentIndex - 1].id
+                            }
+                        } label: {
+                            Image(systemName: "chevron.left")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(currentIndex <= 0)
+                        .help("Previous Page")
+                    }
+
+                    Text("Editing Page \(page.pageNumber) of \(store.scannedPages.count)")
+                        .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+
+                    if store.scannedPages.count > 1 {
+                        Button {
+                            if currentIndex + 1 < store.scannedPages.count {
+                                store.selectedScannedPageID = store.scannedPages[currentIndex + 1].id
+                            }
+                        } label: {
+                            Image(systemName: "chevron.right")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(currentIndex + 1 >= store.scannedPages.count)
+                        .help("Next Page")
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button("Reset Page") {
+                        isCropping = false
+                        store.updateSelectedScannedPage { $0.resetEnhancements() }
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11))
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, 2)
+
+                // Card 1: Look & Filter
+                GlassCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("LOOK & FILTER")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .tracking(0.7)
+                            .foregroundStyle(.secondary)
+
+                        Picker("Filter", selection: Binding(
+                            get: { page.postColorMode },
+                            set: { v in store.updateSelectedScannedPage { $0.postColorMode = v } }
+                        )) {
+                            ForEach(ScanPostColorMode.allCases) { m in
+                                Text(m.shortLabel).tag(m)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Tone Level")
+                                    .font(.system(size: 11.5))
+                                Text(Self.intensityLabel(page.filterIntensity))
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            IntensitySwatchStrip(
+                                selection: Binding(
+                                    get: { page.filterIntensity },
+                                    set: { v in store.updateSelectedScannedPage { $0.filterIntensity = v } }
+                                ),
+                                swatchSize: 22,
+                                spacing: 6
+                            )
+                        }
+
+                        if store.scannedPages.count > 1 {
+                            Button {
+                                store.applySelectedPageFilterToAllPages()
+                            } label: {
+                                Label("Copy Look to All \(store.scannedPages.count) Pages", systemImage: "square.stack.3d.up")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .padding(.top, 2)
+                            .help("Copies filter, tone, brightness, contrast, and sharpness from Page \(page.pageNumber) to all pages")
+                        }
+                    }
+                }
+
+                // Card 2: Framing, Crop, Rotate, Straighten & Page Scale
+                GlassCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("FRAMING & SCALE")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .tracking(0.7)
+                            .foregroundStyle(.secondary)
+
+                        // Rotate
+                        HStack(spacing: 6) {
+                            Text("Rotate")
+                                .font(.system(size: 11.5))
+                            Spacer(minLength: 4)
+                            let normRot = ((page.rotationDegrees % 360) + 360) % 360
+                            if normRot != 0 {
+                                Text("\(normRot)°")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button {
+                                store.updateSelectedScannedPage { $0.rotationDegrees = ($0.rotationDegrees + 270) % 360 }
+                            } label: { Image(systemName: "rotate.left") }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .help("Rotate Left 90°")
+
+                            Button {
+                                store.updateSelectedScannedPage { $0.rotationDegrees = ($0.rotationDegrees + 90) % 360 }
+                            } label: { Image(systemName: "rotate.right") }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .help("Rotate Right 90°")
+                        }
+
+                        // Crop
+                        HStack(spacing: 6) {
+                            Text("Crop")
+                                .font(.system(size: 11.5))
+                            Spacer(minLength: 4)
+                            Button(isCropping ? "Done" : "Edit") {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    isCropping.toggle()
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(isCropping ? Color.accentColor : nil)
+                            .controlSize(.mini)
+
+                            Button(isAutoCropping ? "…" : "Auto") {
+                                isAutoCropping = true
+                                Task {
+                                    _ = await store.autoCropSelectedScannedPage()
+                                    isAutoCropping = false
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(isAutoCropping)
+
+                            if !page.cropRect.isFullImage {
+                                Button("Full") {
+                                    store.updateSelectedScannedPage { $0.cropRect = .full }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+
+                        // Straighten
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("Straighten").font(.system(size: 11.5))
+                                Spacer()
+                                Text(String(format: "%+.1f°", page.straightenDegrees))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                if abs(page.straightenDegrees) > 0.05 {
+                                    Button("0°") {
+                                        store.updateSelectedScannedPage { $0.straightenDegrees = 0 }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                            }
+                            Slider(value: Binding(
+                                get: { page.straightenDegrees },
+                                set: { v in store.updateSelectedScannedPage { $0.straightenDegrees = v } }
+                            ), in: -15.0...15.0)
+                        }
+
+                        // Page Scale (centered on white page margins)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("Page Scale").font(.system(size: 11.5))
+                                Spacer()
+                                Text("\(Int((page.contentScale * 100).rounded()))%")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                if page.contentScale < 0.999 {
+                                    Button("100%") {
+                                        store.updateSelectedScannedPage { $0.contentScale = 1.0 }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                            }
+                            Slider(value: Binding(
+                                get: { page.contentScale },
+                                set: { v in store.updateSelectedScannedPage { $0.contentScale = v } }
+                            ), in: 0.25...1.0, step: 0.05)
+                            if page.contentScale < 0.999 {
+                                Text("Centered on white page with margins")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        if page.viewportState.isZoomed {
+                            Divider()
+                            HStack(spacing: 6) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("Canvas Zoom")
+                                        .font(.system(size: 11.5))
+                                    Text("\(page.viewportState.zoomPercent)% · saved on export")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                                Spacer(minLength: 4)
+                                Button("Apply") {
+                                    applyCurrentZoomToSelectedPage()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                Button("100%") {
+                                    withAnimation(.easeOut(duration: 0.14)) { resetZoom() }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                }
+
+                // Card 3: Fine-Tune Adjustments
+                GlassCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack {
+                            Text("FINE-TUNE")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .tracking(0.7)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if abs(page.brightness) > 0.005 || abs(page.contrast - 1.0) > 0.01 || page.sharpness > 0.01 {
+                                Button("Reset") {
+                                    store.updateSelectedScannedPage {
+                                        $0.brightness = 0.0
+                                        $0.contrast = 1.0
+                                        $0.sharpness = 0.0
+                                    }
+                                }
+                                .buttonStyle(.link)
+                                .font(.system(size: 10.5))
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text("Brightness").font(.system(size: 11.5))
+                                Spacer()
+                                Text(String(format: "%+.2f", page.brightness))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: Binding(
+                                get: { page.brightness },
+                                set: { v in store.updateSelectedScannedPage { $0.brightness = v } }
+                            ), in: -0.35...0.35)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text("Contrast").font(.system(size: 11.5))
+                                Spacer()
+                                Text(String(format: "%.2fx", page.contrast))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: Binding(
+                                get: { page.contrast },
+                                set: { v in store.updateSelectedScannedPage { $0.contrast = v } }
+                            ), in: 0.6...1.8)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text("Sharpness").font(.system(size: 11.5))
+                                Spacer()
+                                Text(String(format: "%.2f", page.sharpness))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: Binding(
+                                get: { page.sharpness },
+                                set: { v in store.updateSelectedScannedPage { $0.sharpness = v } }
+                            ), in: 0.0...1.5)
+                        }
+                    }
+                }
+
+                // Card 4: Page Order (Multi-Page only)
+                if store.scannedPages.count > 1 {
+                    GlassCard(padding: 12) {
+                        HStack(spacing: 8) {
+                            Text("PAGE ORDER")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .tracking(0.6)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            Button {
+                                store.moveScannedPage(id: page.id, direction: -1)
+                            } label: {
+                                Image(systemName: "chevron.left")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(page.pageNumber <= 1)
+                            .help("Move Page \(page.pageNumber) earlier")
+
+                            Text("\(page.pageNumber) / \(store.scannedPages.count)")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+
+                            Button {
+                                store.moveScannedPage(id: page.id, direction: 1)
+                            } label: {
+                                Image(systemName: "chevron.right")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(page.pageNumber >= store.scannedPages.count)
+                            .help("Move Page \(page.pageNumber) later")
+
+                            Button(role: .destructive) {
+                                isCropping = false
+                                store.deleteScannedPage(id: page.id)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .help("Delete Page \(page.pageNumber)")
+                        }
+                    }
+                }
+            }
+        } else {
+            GlassCard(padding: 16) {
+                VStack(spacing: 10) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundStyle(.secondary)
+                    Text("No Scanned Page Selected")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("Scan a page from your Canon MX490 or import an image to adjust its filter, crop, scale, and fine-tuning here.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        openImageImportPanel()
+                    } label: {
+                        Label("Import Image…", systemImage: "photo.badge.plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
                 .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(store.selectedPrinter == nil || store.isScanning)
+        }
+    }
 
-            // Export Section
-            if !store.scannedPages.isEmpty {
+    // MARK: Tab 3 — Export (Combined Multi-Page Export & Stitching)
+
+    @ViewBuilder
+    private var exportTabContent: some View {
+        if !store.scannedPages.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
                 GlassCard(padding: 14) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("EXPORT (\(store.scannedPages.count) PAGE\(store.scannedPages.count == 1 ? "" : "S"))")
+                    VStack(alignment: .leading, spacing: 11) {
+                        Text("DOCUMENT EXPORT (\(store.scannedPages.count) PAGE\(store.scannedPages.count == 1 ? "" : "S"))")
                             .font(.system(size: 10.5, weight: .bold))
                             .tracking(0.7)
                             .foregroundStyle(.secondary)
@@ -1203,6 +1468,8 @@ public struct ScanStudioView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
 
+                        Divider()
+
                         Toggle(isOn: $stitchAsSingleDocument) {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Stitch Pages as One Document")
@@ -1215,40 +1482,175 @@ public struct ScanStudioView: View {
                         }
                         .toggleStyle(.switch)
                         .controlSize(.small)
+                    }
+                }
 
-                        if store.scannedPages.count > 1 {
-                            let summary = ScanImageProcessor.combinedSettingsSummary(
-                                for: store.scannedPages,
-                                includeLiveZoom: true
-                            )
-                            Text("Includes all page settings: \(summary)")
-                                .font(.system(size: 10.5))
+                // Per-Page Breakdown of Everything Combined in Export
+                GlassCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("INCLUDED PAGES")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .tracking(0.7)
                                 .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            if !zoomedPages.isEmpty {
+                                Button("Bake Zooms (\(zoomedPages.count))") {
+                                    applyAllZoomedPages()
+                                }
+                                .buttonStyle(.link)
+                                .font(.system(size: 10.5))
+                            }
                         }
 
-                        HStack(spacing: 8) {
-                            Button("Clear All", role: .destructive) {
-                                isCropping = false
-                                resetZoom()
-                                store.scannedPages.removeAll()
-                                store.selectedScannedPageID = nil
-                            }
-                            .buttonStyle(.bordered)
-                            .fixedSize(horizontal: true, vertical: false)
-
+                        ForEach(store.scannedPages) { page in
+                            let isCurrent = page.id == selectedPage?.id
                             Button {
-                                saveScannedDocument()
+                                store.selectedScannedPageID = page.id
+                                inspectorTab = .page
                             } label: {
-                                Label("Save As…", systemImage: "square.and.arrow.down")
-                                    .frame(maxWidth: .infinity)
+                                HStack(spacing: 8) {
+                                    Text("P\(page.pageNumber)")
+                                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(isCurrent ? .white : Color.accentColor)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            isCurrent ? Color.accentColor : Color.accentColor.opacity(0.14),
+                                            in: Capsule()
+                                        )
+
+                                    Text(Self.pageDetailTags(for: page))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+
+                                    Spacer(minLength: 4)
+
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.vertical, 5)
+                                .padding(.horizontal, 7)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(isCurrent ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03))
+                                )
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.plain)
+                            .help("Click to edit Page \(page.pageNumber)")
                         }
                     }
                 }
+
+                Button(role: .destructive) {
+                    isCropping = false
+                    resetZoom()
+                    store.scannedPages.removeAll()
+                    store.selectedScannedPageID = nil
+                    inspectorTab = .scan
+                } label: {
+                    Label("Clear All \(store.scannedPages.count) Page\(store.scannedPages.count == 1 ? "" : "s")", systemImage: "trash")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        } else {
+            GlassCard(padding: 16) {
+                VStack(spacing: 10) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundStyle(.secondary)
+                    Text("Nothing to Export Yet")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("Scan or import pages first to configure PDF/image format, Output Size, and multi-page stitching.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity)
             }
         }
+    }
+
+    // MARK: Pinned Bottom Action Bar (Always Reachable Without Scrolling)
+
+    @ViewBuilder
+    private var inspectorActionFooter: some View {
+        if store.scannedPages.isEmpty {
+            Button {
+                exportBanner = nil
+                Task { await store.startScan() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "scanner.fill")
+                    Text(store.scanSettings.source == .adf ? "Scan from Feeder (ADF)" : "Scan Flatbed Page")
+                        .fontWeight(.semibold)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(store.selectedPrinter == nil || store.isScanning)
+        } else {
+            HStack(spacing: 8) {
+                Button {
+                    exportBanner = nil
+                    Task { await store.startScan() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "scanner.fill")
+                        Text(store.scanSettings.source == .adf ? "Scan ADF" : "Scan Page")
+                            .fontWeight(.medium)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .disabled(store.selectedPrinter == nil || store.isScanning)
+                .help("Scan another page using your New Scan defaults")
+
+                Button {
+                    saveScannedDocument()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "square.and.arrow.down")
+                        Text("Save As…")
+                            .fontWeight(.semibold)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .help("Save scanned document (⌘S)")
+            }
+        }
+    }
+
+    private static func pageDetailTags(for page: ScannedPage) -> String {
+        var tags: [String] = ["\(page.postColorMode.shortLabel) (\(intensityLabel(page.filterIntensity)))"]
+        let rot = ((page.rotationDegrees % 360) + 360) % 360
+        if rot != 0 { tags.append("\(rot)°") }
+        if abs(page.straightenDegrees) > 0.1 {
+            tags.append(String(format: "%+.1f°", page.straightenDegrees))
+        }
+        if !page.cropRect.isFullImage { tags.append("Cropped") }
+        if page.contentScale < 0.999 {
+            tags.append("\(Int((page.contentScale * 100).rounded()))% scale")
+        }
+        if page.viewportState.isZoomed {
+            tags.append("\(page.viewportState.zoomPercent)% zoom")
+        }
+        return tags.joined(separator: " · ")
     }
 
     // MARK: - Helpers & Panels
