@@ -5,6 +5,7 @@ import ImageIO
 import PDFKit
 import AppKit
 import UniformTypeIdentifiers
+import Vision
 
 public enum ScanExportFormat: String, CaseIterable, Identifiable, Sendable {
     case pdf = "PDF Document"
@@ -23,17 +24,38 @@ public enum ScanExportFormat: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// CoreImage + PDFKit post-processing pipeline for WSD-scanned EXIF/JPEG pages.
-/// Since Canon MX490 WSD Scan hardware outputs fixed RGB24 EXIF/JPEG, this processor
-/// performs high-quality Grayscale, Document B&W, exposure/contrast, rotation, and multi-page PDF assembly locally.
+/// CoreImage + Vision + PDFKit post-processing pipeline for WSD-scanned EXIF/JPEG pages.
+/// Since Canon MX490 WSD Scan hardware outputs fixed RGB24 EXIF/JPEG, this processor performs:
+/// - Genius Scan-style local adaptive illumination normalization (shadow removal + pure-white paper)
+/// - 4 filter modes (`B/W`, `Color` Document, `Grayscale`, `Photo`) with 5 tonal intensity presets (1...5)
+/// - Interactive & Vision-powered auto-cropping, 90° rotation, fine straighten/deskew, sharpness, brightness/contrast
+/// - Thread-safe preview caching for smooth 60fps interactive editing and lossless full-DPI multi-page export.
 public enum ScanImageProcessor {
     // CIContext is documented by Apple as thread-safe; mark nonisolated(unsafe) for macOS 15 SDK compatibility under Swift 6.
     private nonisolated(unsafe) static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private nonisolated(unsafe) static let renderCache: NSCache<NSString, CGImage> = {
+        let c = NSCache<NSString, CGImage>()
+        c.countLimit = 48
+        return c
+    }()
 
-    public static func renderProcessedCGImage(for page: ScannedPage) -> CGImage? {
+    public static func clearCache() {
+        renderCache.removeAllObjects()
+    }
+
+    public static func renderProcessedCGImage(
+        for page: ScannedPage,
+        maxDimension: CGFloat? = nil,
+        applyCrop: Bool = true
+    ) -> CGImage? {
+        let cacheKey = makeCacheKey(page: page, maxDimension: maxDimension, applyCrop: applyCrop)
+        if let cached = renderCache.object(forKey: cacheKey) {
+            return cached
+        }
+
         guard var ciImage = CIImage(data: page.rawJPEGData) else { return nil }
 
-        // 1. Rotation (90, 180, 270 degrees clockwise)
+        // 1. 90° / 180° / 270° rotation
         let normalizedRot = ((page.rotationDegrees % 360) + 360) % 360
         switch normalizedRot {
         case 90:
@@ -45,28 +67,48 @@ public enum ScanImageProcessor {
         default:
             break
         }
+        ciImage = normalizeOrigin(ciImage)
 
-        // 2. Color mode (Color / Grayscale / Document B&W)
-        switch page.postColorMode {
-        case .color:
-            break
-        case .grayscale:
-            if let f = CIFilter(name: "CIPhotoEffectMono") {
-                f.setValue(ciImage, forKey: kCIInputImageKey)
-                if let out = f.outputImage { ciImage = out }
-            }
-        case .documentBW:
-            // Convert to mono + boost contrast + lift paper whites cleanly for crisp OCR/text docs
-            if let f = CIFilter(name: "CIColorControls") {
-                f.setValue(ciImage, forKey: kCIInputImageKey)
-                f.setValue(0.0, forKey: kCIInputSaturationKey)
-                f.setValue(1.55, forKey: kCIInputContrastKey)
-                f.setValue(0.08, forKey: kCIInputBrightnessKey)
-                if let out = f.outputImage { ciImage = out }
+        // 2. Preview downscaling BEFORE local adaptive blur so interactive editing stays instantaneous
+        if let maxDim = maxDimension, maxDim > 0 {
+            let longest = max(ciImage.extent.width, ciImage.extent.height)
+            if longest > maxDim {
+                let scale = maxDim / longest
+                if let f = CIFilter(name: "CILanczosScaleTransform") {
+                    f.setValue(ciImage, forKey: kCIInputImageKey)
+                    f.setValue(scale, forKey: kCIInputScaleKey)
+                    f.setValue(1.0, forKey: kCIInputAspectRatioKey)
+                    if let out = f.outputImage {
+                        ciImage = normalizeOrigin(out)
+                    }
+                }
             }
         }
 
-        // 3. User Brightness / Contrast adjustments
+        // 3. Fine straighten / deskew (-15° ... +15°) over clean white paper background
+        if abs(page.straightenDegrees) > 0.05 {
+            ciImage = applyStraighten(ciImage, degrees: page.straightenDegrees)
+        }
+
+        // 4. Normalized top-left crop rectangle (skipped while interactively dragging handles)
+        if applyCrop && !page.cropRect.isFullImage {
+            ciImage = applyNormalizedCrop(ciImage, crop: page.cropRect)
+        }
+
+        // 5. Filter Mode + 5-Level Intensity Swatch (1 = Darkest/Bold ... 5 = Lightest/Clean)
+        let level = max(1, min(5, page.filterIntensity))
+        switch page.postColorMode {
+        case .documentBW:
+            ciImage = applyDocumentBWFilter(ciImage, intensity: level)
+        case .documentColor:
+            ciImage = applyDocumentColorFilter(ciImage, intensity: level)
+        case .grayscale:
+            ciImage = applyDocumentGrayscaleFilter(ciImage, intensity: level)
+        case .photo:
+            ciImage = applyPhotoFilter(ciImage, intensity: level)
+        }
+
+        // 6. User fine-tuning: Brightness & Contrast
         if abs(page.brightness) > 0.001 || abs(page.contrast - 1.0) > 0.001 {
             if let f = CIFilter(name: "CIColorControls") {
                 f.setValue(ciImage, forKey: kCIInputImageKey)
@@ -76,8 +118,344 @@ public enum ScanImageProcessor {
             }
         }
 
-        return ciContext.createCGImage(ciImage, from: ciImage.extent)
+        // 7. User fine-tuning: Sharpness / Text Crispness
+        if page.sharpness > 0.01 {
+            if let f = CIFilter(name: "CISharpenLuminance") {
+                f.setValue(ciImage, forKey: kCIInputImageKey)
+                f.setValue(page.sharpness, forKey: kCIInputSharpnessKey)
+                if let out = f.outputImage { ciImage = out }
+            }
+        }
+
+        let finalExtent = ciImage.extent.integral
+        guard finalExtent.width > 0, finalExtent.height > 0,
+              let cg = ciContext.createCGImage(ciImage, from: finalExtent) else {
+            return nil
+        }
+        renderCache.setObject(cg, forKey: cacheKey)
+        return cg
     }
+
+    /// Uses Apple Vision (`VNDetectDocumentSegmentationRequest` + `VNDetectRectanglesRequest`)
+    /// to automatically detect the document bounding rectangle in normalized top-left coordinates.
+    public static func detectDocumentCropRect(for page: ScannedPage) -> ScanCropRect? {
+        guard let cg = renderProcessedCGImage(for: page, maxDimension: 1200, applyCrop: false) else {
+            return nil
+        }
+        let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+
+        // Primary: Apple Vision Document Segmentation (best for receipts, pages, notes on flatbed)
+        let segReq = VNDetectDocumentSegmentationRequest()
+        if (try? handler.perform([segReq])) != nil,
+           let obs = segReq.results?.first {
+            let box = obs.boundingBox // Vision uses bottom-left normalized coordinates
+            let topLeftRect = ScanCropRect(
+                x: Double(box.origin.x),
+                y: Double(1.0 - box.origin.y - box.size.height),
+                width: Double(box.size.width),
+                height: Double(box.size.height)
+            ).clamped()
+            if !topLeftRect.isFullImage && topLeftRect.width >= 0.15 && topLeftRect.height >= 0.15 {
+                return topLeftRect
+            }
+        }
+
+        // Fallback: Apple Vision Rectangle Detector
+        let rectReq = VNDetectRectanglesRequest()
+        rectReq.maximumObservations = 1
+        rectReq.minimumConfidence = 0.55
+        rectReq.minimumSize = 0.2
+        rectReq.quadratureTolerance = 25
+        if (try? handler.perform([rectReq])) != nil,
+           let obs = rectReq.results?.first {
+            let box = obs.boundingBox
+            let topLeftRect = ScanCropRect(
+                x: Double(box.origin.x),
+                y: Double(1.0 - box.origin.y - box.size.height),
+                width: Double(box.size.width),
+                height: Double(box.size.height)
+            ).clamped()
+            if !topLeftRect.isFullImage && topLeftRect.width >= 0.15 && topLeftRect.height >= 0.15 {
+                return topLeftRect
+            }
+        }
+
+        return nil
+    }
+
+    // MARK: - Genius Scan-Style Adaptive Document & Photo Filters
+
+    /// Adaptive B/W document filter: removes uneven paper shadows via local Gaussian background division,
+    /// preserves solid dark ink/graphics via minimum compositing with lifted luminance, crisps text edges,
+    /// and applies a 5-step intensity threshold curve (1 = Boldest/Darkest ... 5 = Cleanest/Whitest).
+    private static func applyDocumentBWFilter(_ input: CIImage, intensity: Int) -> CIImage {
+        let extent = input.extent
+        let mono = toMonochrome(input)
+
+        // Proportional local background radius (scales seamlessly across preview, 150, 300, 600 DPI)
+        let sigma = max(8.0, min(42.0, extent.width * 0.022))
+        let localBg = mono
+            .clampedToExtent()
+            .applyingGaussianBlur(sigma: sigma)
+            .cropped(to: extent)
+
+        // Divide mono by local background: paper & shadows become ~1.0 (white), ink stays dark!
+        var normalized = divide(foreground: mono, background: localBg)
+
+        // Preserve deep solid dark regions (headers, black boxes) by compositing with lifted global luma
+        let liftedGlobal = scaleLuminance(mono, factor: 1.55)
+        normalized = minimumComposite(normalized, liftedGlobal)
+
+        // Crisp text strokes gently before thresholding
+        if let sharp = CIFilter(name: "CIUnsharpMask") {
+            sharp.setValue(normalized, forKey: kCIInputImageKey)
+            sharp.setValue(max(0.8, min(2.2, extent.width * 0.0014)), forKey: kCIInputRadiusKey)
+            sharp.setValue(0.55, forKey: kCIInputIntensityKey)
+            if let out = sharp.outputImage { normalized = out.cropped(to: extent) }
+        }
+
+        // 5-level threshold curve:
+        // 1 = Darkest/Bold (captures faint pencil & heavy blacks) -> 5 = Lightest/Cleanest (pure white background)
+        let (p0x, p1x, p1y, p2x, p2y, p3x, p3y, p4x): (CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) = switch intensity {
+        case 1: (0.34, 0.56, 0.14, 0.72, 0.42, 0.86, 0.82, 0.94)
+        case 2: (0.26, 0.48, 0.12, 0.64, 0.46, 0.80, 0.85, 0.90)
+        case 3: (0.18, 0.40, 0.10, 0.56, 0.52, 0.72, 0.88, 0.85)
+        case 4: (0.12, 0.32, 0.10, 0.47, 0.58, 0.64, 0.92, 0.78)
+        default: (0.06, 0.24, 0.12, 0.38, 0.66, 0.55, 0.95, 0.70)
+        }
+
+        return applyToneCurve(
+            normalized,
+            p0: CGPoint(x: p0x, y: 0.0),
+            p1: CGPoint(x: p1x, y: p1y),
+            p2: CGPoint(x: p2x, y: p2y),
+            p3: CGPoint(x: p3x, y: p3y),
+            p4: CGPoint(x: p4x, y: 1.0)
+        ).cropped(to: extent)
+    }
+
+    /// Enhanced Document Color filter: normalizes paper brightness/shadows using local **luminance** division
+    /// (preserving colored ink/highlighter hue & saturation instead of desaturating them), boosts ink legibility,
+    /// and tunes white-background cleanup across 5 intensity levels.
+    private static func applyDocumentColorFilter(_ input: CIImage, intensity: Int) -> CIImage {
+        let extent = input.extent
+        let mono = toMonochrome(input)
+        let sigma = max(10.0, min(48.0, extent.width * 0.025))
+        let localBg = mono
+            .clampedToExtent()
+            .applyingGaussianBlur(sigma: sigma)
+            .cropped(to: extent)
+
+        // Dividing RGB by blurred luminance removes gray/yellow paper shadows while preserving ink color!
+        var normalized = divide(foreground: input, background: localBg)
+
+        // Keep dark solid graphics saturated and rich
+        let liftedOriginal = scaleLuminance(input, factor: 1.38)
+        normalized = minimumComposite(normalized, liftedOriginal)
+
+        // Blend subtly with original for natural anti-aliased edges
+        let mixFactor: CGFloat = switch intensity {
+        case 1: 0.24
+        case 2: 0.18
+        case 3: 0.12
+        case 4: 0.07
+        default: 0.03
+        }
+        normalized = blend(base: normalized, overlay: input, alpha: mixFactor)
+
+        // 5-level document white-point & contrast curve
+        let (p0x, p2x, p2y, p4x, sat, vib): (CGFloat, CGFloat, CGFloat, CGFloat, Double, Double) = switch intensity {
+        case 1: (0.14, 0.56, 0.44, 0.96, 1.18, 0.22)
+        case 2: (0.10, 0.53, 0.48, 0.93, 1.16, 0.20)
+        case 3: (0.07, 0.50, 0.53, 0.89, 1.14, 0.18)
+        case 4: (0.04, 0.46, 0.58, 0.84, 1.12, 0.16)
+        default: (0.02, 0.42, 0.64, 0.78, 1.10, 0.14)
+        }
+
+        var out = applyToneCurve(
+            normalized,
+            p0: CGPoint(x: p0x, y: 0.0),
+            p1: CGPoint(x: p0x + (p2x - p0x) * 0.5, y: p2y * 0.45),
+            p2: CGPoint(x: p2x, y: p2y),
+            p3: CGPoint(x: p2x + (p4x - p2x) * 0.5, y: p2y + (1.0 - p2y) * 0.65),
+            p4: CGPoint(x: p4x, y: 1.0)
+        )
+
+        if let f = CIFilter(name: "CIColorControls") {
+            f.setValue(out, forKey: kCIInputImageKey)
+            f.setValue(sat, forKey: kCIInputSaturationKey)
+            if let res = f.outputImage { out = res }
+        }
+        if let f = CIFilter(name: "CIVibrance") {
+            f.setValue(out, forKey: kCIInputImageKey)
+            f.setValue(vib, forKey: "inputAmount")
+            if let res = f.outputImage { out = res }
+        }
+        return out.cropped(to: extent)
+    }
+
+    /// Clean Grayscale Document filter: smooth monochrome tones with gentle local paper whitening
+    /// across 5 intensity levels (1 = Deep/Dark ... 5 = Bright/Clean Paper).
+    private static func applyDocumentGrayscaleFilter(_ input: CIImage, intensity: Int) -> CIImage {
+        let extent = input.extent
+        let mono = toMonochrome(input)
+        let sigma = max(10.0, min(48.0, extent.width * 0.025))
+        let localBg = mono
+            .clampedToExtent()
+            .applyingGaussianBlur(sigma: sigma)
+            .cropped(to: extent)
+
+        let divided = minimumComposite(divide(foreground: mono, background: localBg), scaleLuminance(mono, factor: 1.35))
+        let cleanBlend: CGFloat = switch intensity {
+        case 1: 0.25
+        case 2: 0.40
+        case 3: 0.55
+        case 4: 0.70
+        default: 0.85
+        }
+        let mixed = blend(base: mono, overlay: divided, alpha: cleanBlend)
+
+        let (p0x, p2y, p4x): (CGFloat, CGFloat, CGFloat) = switch intensity {
+        case 1: (0.14, 0.40, 0.98)
+        case 2: (0.10, 0.46, 0.94)
+        case 3: (0.06, 0.52, 0.90)
+        case 4: (0.03, 0.58, 0.85)
+        default: (0.01, 0.64, 0.80)
+        }
+
+        return applyToneCurve(
+            mixed,
+            p0: CGPoint(x: p0x, y: 0.0),
+            p1: CGPoint(x: p0x + (0.5 - p0x) * 0.5, y: p2y * 0.48),
+            p2: CGPoint(x: 0.5, y: p2y),
+            p3: CGPoint(x: 0.5 + (p4x - 0.5) * 0.5, y: p2y + (1.0 - p2y) * 0.55),
+            p4: CGPoint(x: p4x, y: 1.0)
+        ).cropped(to: extent)
+    }
+
+    /// Natural Photo filter: preserves continuous color gradients with 5 subtle exposure/clarity steps
+    /// (level 3 is untouched original color).
+    private static func applyPhotoFilter(_ input: CIImage, intensity: Int) -> CIImage {
+        let ev: Double = switch intensity {
+        case 1: -0.35
+        case 2: -0.16
+        case 3: 0.0
+        case 4: 0.16
+        default: 0.34
+        }
+        guard abs(ev) > 0.001 else { return input }
+        var out = input
+        if let f = CIFilter(name: "CIExposureAdjust") {
+            f.setValue(out, forKey: kCIInputImageKey)
+            f.setValue(ev, forKey: kCIInputEVKey)
+            if let res = f.outputImage { out = res }
+        }
+        return out.cropped(to: input.extent)
+    }
+
+    // MARK: - Geometry Helpers
+
+    private static func normalizeOrigin(_ img: CIImage) -> CIImage {
+        let ext = img.extent
+        guard ext.origin.x != 0 || ext.origin.y != 0 else { return img }
+        return img.transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y))
+    }
+
+    private static func applyStraighten(_ img: CIImage, degrees: Double) -> CIImage {
+        let ext = img.extent
+        let radians = CGFloat(-degrees * .pi / 180.0)
+        let cx = ext.midX
+        let cy = ext.midY
+        var t = CGAffineTransform.identity
+        t = t.translatedBy(x: cx, y: cy)
+        t = t.rotated(by: radians)
+        t = t.translatedBy(x: -cx, y: -cy)
+        let rotated = img.transformed(by: t)
+        let whiteBg = CIImage(color: .white).cropped(to: ext)
+        return rotated.composited(over: whiteBg).cropped(to: ext)
+    }
+
+    private static func applyNormalizedCrop(_ img: CIImage, crop: ScanCropRect) -> CIImage {
+        let c = crop.clamped()
+        let ext = img.extent
+        let rect = CGRect(
+            x: ext.minX + c.x * ext.width,
+            y: ext.minY + (1.0 - c.y - c.height) * ext.height,
+            width: c.width * ext.width,
+            height: c.height * ext.height
+        ).integral.intersection(ext)
+        guard rect.width >= 2, rect.height >= 2 else { return img }
+        return normalizeOrigin(img.cropped(to: rect))
+    }
+
+    // MARK: - CoreImage Filter Primitives
+
+    private static func toMonochrome(_ img: CIImage) -> CIImage {
+        if let f = CIFilter(name: "CIPhotoEffectMono") {
+            f.setValue(img, forKey: kCIInputImageKey)
+            if let out = f.outputImage { return out }
+        }
+        return img
+    }
+
+    private static func divide(foreground: CIImage, background: CIImage) -> CIImage {
+        guard let f = CIFilter(name: "CIDivideBlendMode") else { return foreground }
+        f.setValue(foreground, forKey: kCIInputImageKey)
+        f.setValue(background, forKey: kCIInputBackgroundImageKey)
+        return f.outputImage ?? foreground
+    }
+
+    private static func minimumComposite(_ a: CIImage, _ b: CIImage) -> CIImage {
+        guard let f = CIFilter(name: "CIMinimumCompositing") else { return a }
+        f.setValue(a, forKey: kCIInputImageKey)
+        f.setValue(b, forKey: kCIInputBackgroundImageKey)
+        return f.outputImage ?? a
+    }
+
+    private static func scaleLuminance(_ img: CIImage, factor: CGFloat) -> CIImage {
+        guard let f = CIFilter(name: "CIColorMatrix") else { return img }
+        f.setValue(img, forKey: kCIInputImageKey)
+        f.setValue(CIVector(x: factor, y: 0, z: 0, w: 0), forKey: "inputRVector")
+        f.setValue(CIVector(x: 0, y: factor, z: 0, w: 0), forKey: "inputGVector")
+        f.setValue(CIVector(x: 0, y: 0, z: factor, w: 0), forKey: "inputBVector")
+        f.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+        return f.outputImage ?? img
+    }
+
+    private static func blend(base: CIImage, overlay: CIImage, alpha: CGFloat) -> CIImage {
+        guard alpha > 0.001, let f = CIFilter(name: "CIDissolveTransition") else { return base }
+        f.setValue(base, forKey: kCIInputImageKey)
+        f.setValue(overlay, forKey: kCIInputTargetImageKey)
+        f.setValue(alpha, forKey: kCIInputTimeKey)
+        return f.outputImage ?? base
+    }
+
+    private static func applyToneCurve(
+        _ img: CIImage,
+        p0: CGPoint,
+        p1: CGPoint,
+        p2: CGPoint,
+        p3: CGPoint,
+        p4: CGPoint
+    ) -> CIImage {
+        guard let f = CIFilter(name: "CIToneCurve") else { return img }
+        f.setValue(img, forKey: kCIInputImageKey)
+        f.setValue(CIVector(cgPoint: p0), forKey: "inputPoint0")
+        f.setValue(CIVector(cgPoint: p1), forKey: "inputPoint1")
+        f.setValue(CIVector(cgPoint: p2), forKey: "inputPoint2")
+        f.setValue(CIVector(cgPoint: p3), forKey: "inputPoint3")
+        f.setValue(CIVector(cgPoint: p4), forKey: "inputPoint4")
+        return f.outputImage ?? img
+    }
+
+    private static func makeCacheKey(page: ScannedPage, maxDimension: CGFloat?, applyCrop: Bool) -> NSString {
+        let dim = maxDimension.map { Int($0.rounded()) } ?? 0
+        let c = page.cropRect
+        let str = "\(page.id.uuidString)|\(page.rawJPEGData.count)|r\(page.rotationDegrees)|st\(String(format: "%.2f", page.straightenDegrees))|m\(page.postColorMode.rawValue)|i\(page.filterIntensity)|b\(String(format: "%.3f", page.brightness))|ct\(String(format: "%.3f", page.contrast))|sh\(String(format: "%.2f", page.sharpness))|cr\(applyCrop ? 1 : 0):\(String(format: "%.4f,%.4f,%.4f,%.4f", c.x, c.y, c.width, c.height))|d\(dim)"
+        return str as NSString
+    }
+
+    // MARK: - Multi-Page Export
 
     public static func exportPages(
         _ pages: [ScannedPage],

@@ -34,6 +34,11 @@ public struct OverviewView: View {
                 quickIPInput = store.selectedPrinter?.preferredAddress ?? store.manualHostInput
             }
         }
+        .onChange(of: store.selectedPrinter?.preferredAddress) { _, newAddr in
+            if let newAddr, !newAddr.isEmpty {
+                quickIPInput = newAddr
+            }
+        }
     }
 
     private var localNetworkPermissionBanner: some View {

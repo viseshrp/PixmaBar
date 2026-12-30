@@ -776,11 +776,62 @@ public enum ScanContentType: String, CaseIterable, Identifiable, Sendable, Codab
 }
 
 public enum ScanPostColorMode: String, CaseIterable, Identifiable, Sendable, Codable {
-    case color = "Color"
+    case documentBW = "B/W"
+    case documentColor = "Color"
     case grayscale = "Grayscale"
-    case documentBW = "Document B&W"
+    case photo = "Photo"
 
     public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .documentBW: return "B/W"
+        case .documentColor: return "Color"
+        case .grayscale: return "Gray"
+        case .photo: return "Photo"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        switch raw {
+        case "Document B&W", "B/W": self = .documentBW
+        case "Color": self = .documentColor
+        case "Grayscale", "Gray": self = .grayscale
+        case "Photo": self = .photo
+        default: self = .documentColor
+        }
+    }
+}
+
+/// Normalized crop rectangle in top-left origin coordinates (`0...1`), applied in the page's rotated space.
+public struct ScanCropRect: Sendable, Codable, Hashable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public static let full = ScanCropRect(x: 0, y: 0, width: 1, height: 1)
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    public var isFullImage: Bool {
+        x <= 0.002 && y <= 0.002 && width >= 0.996 && height >= 0.996
+    }
+
+    public func clamped(minSize: Double = 0.08) -> ScanCropRect {
+        let clampedX = max(0, min(x, 1.0 - minSize))
+        let clampedY = max(0, min(y, 1.0 - minSize))
+        let clampedW = max(minSize, min(width, 1.0 - clampedX))
+        let clampedH = max(minSize, min(height, 1.0 - clampedY))
+        return ScanCropRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
+    }
 }
 
 public enum ScanRegionPreset: String, CaseIterable, Identifiable, Sendable, Codable {
@@ -812,7 +863,9 @@ public struct ScanJobSettings: Sendable, Codable, Hashable {
     public var source: ScanInputSource = .platen
     public var dpi: ScanResolutionDPI = .dpi300
     public var contentType: ScanContentType = .text
-    public var postColorMode: ScanPostColorMode = .color
+    public var postColorMode: ScanPostColorMode = .documentColor
+    public var filterIntensity: Int = 3          // 1 (Darkest/Bold) ... 5 (Lightest/Clean)
+    public var autoCropOnScan: Bool = false
     public var regionPreset: ScanRegionPreset = .letter
     public var xOffsetThousandths: Int = 0
     public var yOffsetThousandths: Int = 0
@@ -854,9 +907,13 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
     public var rawJPEGData: Data
     public var dpi: Int
     public var rotationDegrees: Int      // 0, 90, 180, 270
+    public var straightenDegrees: Double // -15.0 ... +15.0
     public var postColorMode: ScanPostColorMode
-    public var brightness: Double        // -0.5 ... 0.5
-    public var contrast: Double          // 0.5 ... 2.0
+    public var filterIntensity: Int      // 1 (Darkest/Bold) ... 5 (Lightest/Clean)
+    public var brightness: Double        // -0.35 ... 0.35
+    public var contrast: Double          // 0.6 ... 1.8
+    public var sharpness: Double         // 0.0 ... 1.5
+    public var cropRect: ScanCropRect
     public var acquiredAt: Date
 
     public init(
@@ -865,9 +922,13 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
         rawJPEGData: Data,
         dpi: Int,
         rotationDegrees: Int = 0,
-        postColorMode: ScanPostColorMode = .color,
+        straightenDegrees: Double = 0.0,
+        postColorMode: ScanPostColorMode = .documentColor,
+        filterIntensity: Int = 3,
         brightness: Double = 0.0,
         contrast: Double = 1.0,
+        sharpness: Double = 0.0,
+        cropRect: ScanCropRect = .full,
         acquiredAt: Date = Date()
     ) {
         self.id = id
@@ -875,9 +936,24 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
         self.rawJPEGData = rawJPEGData
         self.dpi = dpi
         self.rotationDegrees = rotationDegrees
+        self.straightenDegrees = straightenDegrees
         self.postColorMode = postColorMode
+        self.filterIntensity = max(1, min(5, filterIntensity))
         self.brightness = brightness
         self.contrast = contrast
+        self.sharpness = sharpness
+        self.cropRect = cropRect.clamped()
         self.acquiredAt = acquiredAt
+    }
+
+    public mutating func resetEnhancements() {
+        rotationDegrees = 0
+        straightenDegrees = 0.0
+        postColorMode = .photo
+        filterIntensity = 3
+        brightness = 0.0
+        contrast = 1.0
+        sharpness = 0.0
+        cropRect = .full
     }
 }

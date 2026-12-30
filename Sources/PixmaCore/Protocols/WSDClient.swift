@@ -4,6 +4,7 @@ import Network
 public enum WSDError: Error, LocalizedError, Sendable {
     case discoveryTimeout
     case soapFault(code: String, reason: String)
+    case scannerNotAcceptingJobs(String)
     case missingField(String)
     case noImagesAvailable
     case invalidMTOM(String)
@@ -13,6 +14,7 @@ public enum WSDError: Error, LocalizedError, Sendable {
         switch self {
         case .discoveryTimeout: return "WS-Discovery UDP 3702 probe timed out"
         case .soapFault(let code, let reason): return "WSD SOAP Fault (\(code)): \(reason)"
+        case .scannerNotAcceptingJobs(let reason): return "Scanner busy / not accepting jobs: \(reason)"
         case .missingField(let f): return "Missing expected WSD XML field: \(f)"
         case .noImagesAvailable: return "No more scanned pages available from ADF"
         case .invalidMTOM(let m): return "Invalid WSD MTOM multipart payload: \(m)"
@@ -116,7 +118,7 @@ public struct WSDClient: Sendable {
           </wscn:RequestedElements>
         </wscn:GetScannerElementsRequest>
         """
-        let (_, data) = try await postSOAP(
+        let (http, data) = try await postSOAP(
             url: printer.effectiveWSDScanURL,
             action: "http://schemas.microsoft.com/windows/2006/08/wdp/scan/GetScannerElements",
             operationName: "WSD GetScannerElements",
@@ -124,6 +126,9 @@ public struct WSDClient: Sendable {
         )
         let xml = String(data: data, encoding: .utf8) ?? ""
         try Self.throwIfFault(xml)
+        guard (200...299).contains(http.statusCode) else {
+            throw WSDError.httpError(http.statusCode, HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
+        }
         return Self.parseScannerElements(xml)
     }
 
@@ -139,13 +144,13 @@ public struct WSDClient: Sendable {
             region.w != settings.widthThousandths || region.h != settings.heightThousandths) {
             warnings.append("Scan region clamped to hardware bounds (\(region.w)×\(region.h) mil).")
         }
-        if settings.postColorMode != .color {
-            warnings.append("Hardware scans in RGB24 EXIF/JPEG; \(settings.postColorMode.rawValue) will be applied via CoreImage post-scan.")
+        if settings.postColorMode != .photo {
+            warnings.append("Hardware scans in RGB24 EXIF/JPEG; \(settings.postColorMode.rawValue) filter (level \(settings.filterIntensity)/5) will be applied via CoreImage post-scan.")
         }
 
-        let ticketXML = buildScanTicketXML(settings: settings, capabilities: capabilities, jobName: "PixmaBarValidate")
+        let ticketXML = Self.buildScanTicketXML(settings: settings, capabilities: capabilities, jobName: "PixmaBarValidate")
         let body = "<wscn:ValidateScanTicketRequest>\(ticketXML)</wscn:ValidateScanTicketRequest>"
-        let (_, data) = try await postSOAP(
+        let (http, data) = try await postSOAP(
             url: printer.effectiveWSDScanURL,
             action: "http://schemas.microsoft.com/windows/2006/08/wdp/scan/ValidateScanTicket",
             operationName: "WSD ValidateScanTicket",
@@ -153,6 +158,9 @@ public struct WSDClient: Sendable {
         )
         let xml = String(data: data, encoding: .utf8) ?? ""
         try Self.throwIfFault(xml)
+        guard (200...299).contains(http.statusCode) else {
+            throw WSDError.httpError(http.statusCode, HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
+        }
         let valid = (Self.firstTagValue("wscn:ValidTicket", in: xml) ?? "false").lowercased() == "true"
         let ppl = Int(Self.firstTagValue("wscn:PixelsPerLine", in: xml) ?? "0") ?? 0
         let nol = Int(Self.firstTagValue("wscn:NumberOfLines", in: xml) ?? "0") ?? 0
@@ -164,9 +172,9 @@ public struct WSDClient: Sendable {
         settings: ScanJobSettings,
         capabilities: ScannerCapabilities = .mx490Default
     ) async throws -> WSDScanJobHandle {
-        let ticketXML = buildScanTicketXML(settings: settings, capabilities: capabilities, jobName: "PixmaBarScan")
+        let ticketXML = Self.buildScanTicketXML(settings: settings, capabilities: capabilities, jobName: "PixmaBarScan")
         let body = "<wscn:CreateScanJobRequest>\(ticketXML)</wscn:CreateScanJobRequest>"
-        let (_, data) = try await postSOAP(
+        let (http, data) = try await postSOAP(
             url: printer.effectiveWSDScanURL,
             action: "http://schemas.microsoft.com/windows/2006/08/wdp/scan/CreateScanJob",
             operationName: "WSD CreateScanJob",
@@ -175,6 +183,9 @@ public struct WSDClient: Sendable {
         )
         let xml = String(data: data, encoding: .utf8) ?? ""
         try Self.throwIfFault(xml)
+        guard (200...299).contains(http.statusCode) else {
+            throw WSDError.httpError(http.statusCode, HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
+        }
         guard let jobIDStr = Self.firstTagValue("wscn:JobId", in: xml),
               let jobID = Int(jobIDStr),
               let token = Self.firstTagValue("wscn:JobToken", in: xml) else {
@@ -193,12 +204,13 @@ public struct WSDClient: Sendable {
         jobToken: String,
         documentName: String = "scan.jpg"
     ) async throws -> Data {
+        let safeDocName = Self.xmlEscape(documentName)
         let body = """
         <wscn:RetrieveImageRequest>
           <wscn:JobId>\(jobID)</wscn:JobId>
-          <wscn:JobToken>\(jobToken)</wscn:JobToken>
+          <wscn:JobToken>\(Self.xmlEscape(jobToken))</wscn:JobToken>
           <wscn:DocumentDescription>
-            <wscn:DocumentName>\(documentName)</wscn:DocumentName>
+            <wscn:DocumentName>\(safeDocName)</wscn:DocumentName>
           </wscn:DocumentDescription>
         </wscn:RetrieveImageRequest>
         """
@@ -210,12 +222,15 @@ public struct WSDClient: Sendable {
             timeout: 120
         )
         let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
-        if contentType.lowercased().contains("multipart/related") {
+        if (200...299).contains(http.statusCode), contentType.lowercased().contains("multipart/related") {
             return try Self.extractBinaryFromMTOM(data: data, contentTypeHeader: contentType)
         }
         // Check if SOAP fault (e.g. ClientErrorNoImagesAvailable when ADF empties)
         let xml = String(data: data, encoding: .utf8) ?? ""
         try Self.throwIfFault(xml)
+        guard (200...299).contains(http.statusCode) else {
+            throw WSDError.httpError(http.statusCode, HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
+        }
         // Fallback: look for raw JPEG SOI/EOI markers directly
         if let jpeg = Self.extractEmbeddedJPEG(from: data) {
             return jpeg
@@ -380,8 +395,10 @@ public struct WSDClient: Sendable {
         var boundary: String?
         for param in contentTypeHeader.split(separator: ";") {
             let trimmed = param.trimmingCharacters(in: .whitespaces)
-            if trimmed.lowercased().hasPrefix("boundary=") {
-                boundary = String(trimmed.dropFirst("boundary=".count)).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            let parts = trimmed.split(separator: "=", maxSplits: 1)
+            if parts.count == 2,
+               parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "boundary" {
+                boundary = parts[1].trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
                 break
             }
         }
@@ -391,7 +408,8 @@ public struct WSDClient: Sendable {
         }
 
         let delim = Data("--\(boundary)".utf8)
-        let headerSep = Data("\r\n\r\n".utf8)
+        let crlfHeaderSep = Data("\r\n\r\n".utf8)
+        let lfHeaderSep = Data("\n\n".utf8)
         var cursor = data.startIndex
         var candidateParts: [(headers: String, body: Data)] = []
 
@@ -405,12 +423,14 @@ public struct WSDClient: Sendable {
             let partEnd = nextRange?.lowerBound ?? data.endIndex
             let partSlice = data[afterDelim..<partEnd]
 
-            if let sep = partSlice.range(of: headerSep) {
+            if let sep = partSlice.range(of: crlfHeaderSep) ?? partSlice.range(of: lfHeaderSep) {
                 let hdrStr = String(data: partSlice[partSlice.startIndex..<sep.lowerBound], encoding: .utf8) ?? ""
                 var body = Data(partSlice[sep.upperBound..<partSlice.endIndex])
-                // Trim trailing \r\n before next boundary
+                // Trim trailing \r\n or \n before next boundary
                 if body.count >= 2 && body.suffix(2) == Data("\r\n".utf8) {
                     body.removeLast(2)
+                } else if body.count >= 1 && body.last == 0x0A {
+                    body.removeLast(1)
                 }
                 candidateParts.append((hdrStr, body))
             }
@@ -451,29 +471,49 @@ public struct WSDClient: Sendable {
     }
 
     public static func throwIfFault(_ xml: String) throws {
-        guard xml.contains("<soap:Fault") || xml.contains(":Fault>") else { return }
-        let subcode = firstTagValue("soap:Subcode", in: xml)
-            .flatMap { firstTagValue("soap:Value", in: $0) }
-            ?? firstTagValue("soap:Value", in: xml)
+        guard xml.contains("<soap:Fault") || xml.contains(":Fault>") || xml.contains("<Fault>") else { return }
+        let subcode = firstLocalTagValue("Subcode", in: xml)
+            .flatMap { firstLocalTagValue("Value", in: $0) }
+            ?? firstLocalTagValue("Value", in: xml)
             ?? "Fault"
-        let reason = firstTagValue("soap:Text", in: xml) ?? "SOAP Fault"
-        if subcode.contains("ClientErrorNoImagesAvailable") || reason.lowercased().contains("no images") {
+        let baseReason = firstLocalTagValue("Text", in: xml) ?? "SOAP Fault"
+        let detail = firstLocalTagValue("Detail", in: xml) ?? ""
+        let reason = detail.isEmpty ? baseReason : "\(baseReason) [\(detail)]"
+
+        if subcode.contains("ClientErrorNoImagesAvailable") || baseReason.lowercased().contains("no images") {
             throw WSDError.noImagesAvailable
+        }
+        if subcode.contains("ServerErrorNotAcceptingJobs") {
+            throw WSDError.scannerNotAcceptingJobs(reason)
         }
         throw WSDError.soapFault(code: subcode, reason: reason)
     }
 
-    // MARK: - Private Builders & Helpers
+    // MARK: - Scan Ticket Builder (Unit-Testable)
 
-    private func buildScanTicketXML(settings: ScanJobSettings, capabilities: ScannerCapabilities, jobName: String) -> String {
+    /// Builds a WSD `ScanTicket` strictly conforming to Canon PIXMA `KS_HTTP/1.0` firmware requirements.
+    /// NOTE: Although `<wscn:JobInformation>` is optional in Microsoft's WS-Scan XSD (and Canon's
+    /// `ValidateScanTicket` accepts tickets without it), Canon's `CreateScanJob` strictly requires
+    /// `<wscn:JobInformation>` inside `<wscn:JobDescription>` or rejects with `wscn:InvalidArgs`
+    /// (`<soap:Detail>JobInformation</soap:Detail>`) while leaving the scanner locked in `Processing`.
+    public static func buildScanTicketXML(
+        settings: ScanJobSettings,
+        capabilities: ScannerCapabilities = .mx490Default,
+        jobName: String,
+        userName: String = NSUserName()
+    ) -> String {
         let r = settings.clampedRegion(using: capabilities)
         let imagesToTransfer = (settings.source == .adf && settings.scanAllADFPages) ? 0 : 1
+        let safeJobName = xmlEscape(jobName.isEmpty ? "PixmaBarScan" : jobName)
+        let trimmedUser = userName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeUser = xmlEscape(trimmedUser.isEmpty ? "PixmaBar" : trimmedUser)
         // Always request RGB24 + exif + compression 50 on wire (exact MX490 hardware capabilities).
         return """
         <wscn:ScanTicket>
           <wscn:JobDescription>
-            <wscn:JobName>\(jobName)</wscn:JobName>
-            <wscn:JobOriginatingUserName>\(NSUserName())</wscn:JobOriginatingUserName>
+            <wscn:JobName>\(safeJobName)</wscn:JobName>
+            <wscn:JobOriginatingUserName>\(safeUser)</wscn:JobOriginatingUserName>
+            <wscn:JobInformation>PixmaBar WSD Scan</wscn:JobInformation>
           </wscn:JobDescription>
           <wscn:DocumentParameters>
             <wscn:Format>exif</wscn:Format>
@@ -512,6 +552,14 @@ public struct WSDClient: Sendable {
         """
     }
 
+    private static func xmlEscape(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&apos;")
+    }
+
     private func postSOAP(
         url: URL,
         action: String,
@@ -548,6 +596,7 @@ public struct WSDClient: Sendable {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/soap+xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("close", forHTTPHeaderField: "Connection")
         req.httpBody = Data(xml.utf8)
         req.timeoutInterval = timeout
 
@@ -569,6 +618,17 @@ public struct WSDClient: Sendable {
             )
             throw error
         }
+    }
+
+    private static func firstLocalTagValue(_ localTag: String, in xml: String) -> String? {
+        let escaped = NSRegularExpression.escapedPattern(for: localTag)
+        let pattern = "<(?:[A-Za-z0-9_\\-]+:)?\(escaped)(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[A-Za-z0-9_\\-]+:)?\(escaped)>"
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let m = regex.firstMatch(in: xml, range: NSRange(xml.startIndex..., in: xml)),
+              let range = Range(m.range(at: 1), in: xml) else {
+            return nil
+        }
+        return String(xml[range]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func firstTagValue(_ tag: String, in xml: String) -> String? {

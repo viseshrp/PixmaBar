@@ -3,12 +3,16 @@ import AppKit
 import UniformTypeIdentifiers
 import PixmaCore
 
-/// End-to-End Zero-Driver WSD Scan Studio (Platen & Multi-Page ADF) with live CoreImage editing,
-/// multi-page filmstrip, PDF/JPEG/PNG/TIFF export, and Advanced numeric region controls hidden behind toggle.
+/// End-to-End Zero-Driver WSD Scan Studio (Platen & Multi-Page ADF) with Genius Scan-style
+/// adaptive B/W / Color / Gray / Photo filters, 5-level tonal intensity swatches, interactive
+/// drag-handle & Vision auto-cropping, fine straighten & sharpness sliders, multi-page filmstrip,
+/// and PDF/JPEG/PNG/TIFF export.
 public struct ScanStudioView: View {
     @Bindable public var store: PrinterStore
     @State private var exportFormat: ScanExportFormat = .pdf
     @State private var exportBanner: String?
+    @State private var isCropping: Bool = false
+    @State private var isAutoCropping: Bool = false
 
     public init(store: PrinterStore) {
         self.store = store
@@ -25,8 +29,8 @@ public struct ScanStudioView: View {
                 HSplitView {
                     canvasAndFilmstrip
                         .frame(
-                            minWidth: 320,
-                            idealWidth: max(360, geo.size.width - 330),
+                            minWidth: 340,
+                            idealWidth: max(380, geo.size.width - 330),
                             maxWidth: .infinity,
                             maxHeight: .infinity
                         )
@@ -41,7 +45,7 @@ public struct ScanStudioView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         canvasAndFilmstrip
-                            .frame(height: max(320, min(440, geo.size.height * 0.52)))
+                            .frame(height: max(380, min(520, geo.size.height * 0.58)))
                         Divider()
                         controlsContent
                             .padding(16)
@@ -49,12 +53,15 @@ public struct ScanStudioView: View {
                 }
             }
         }
+        .onChange(of: store.selectedScannedPageID) { _, _ in
+            isCropping = false
+        }
     }
 
-    // MARK: - Left: Live Scanned Page Canvas + Multi-Page Filmstrip
+    // MARK: - Left: Live Scanned Page Canvas + Genius-Style Filter Bar + Filmstrip
 
     private var canvasAndFilmstrip: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             // Top bar for active scanned page actions
             Group {
                 if let page = selectedPage {
@@ -78,6 +85,13 @@ public struct ScanStudioView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 6)
+                        Button {
+                            openImageImportPanel()
+                        } label: {
+                            Label("Import Image…", systemImage: "photo.badge.plus")
+                        }
+                        .help("Import an image to apply document filters, crop, or combine into a PDF")
+
                         if let sc = store.telemetry.scannerCapabilities {
                             Button {
                                 Task { await store.refreshAll(includeExtended: false) }
@@ -99,7 +113,7 @@ public struct ScanStudioView: View {
             .padding(.horizontal, 18)
             .padding(.top, 14)
 
-            // Main Canvas
+            // Main Canvas (with live interactive crop overlay when Crop is active)
             ZStack {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(Color.primary.opacity(0.035))
@@ -108,13 +122,94 @@ public struct ScanStudioView: View {
                             .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
                     )
 
-                if let page = selectedPage, let cg = ScanImageProcessor.renderProcessedCGImage(for: page) {
-                    Image(nsImage: NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
-                        .resizable()
-                        .scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                        .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
-                        .padding(20)
+                if let page = selectedPage,
+                   let cg = ScanImageProcessor.renderProcessedCGImage(
+                       for: page,
+                       maxDimension: 1400,
+                       applyCrop: !isCropping
+                   ) {
+                    GeometryReader { canvasGeo in
+                        let inset: CGFloat = isCropping ? 22 : 16
+                        let availableRect = CGRect(
+                            x: inset,
+                            y: isCropping ? 48 : inset,
+                            width: max(40, canvasGeo.size.width - inset * 2),
+                            height: max(40, canvasGeo.size.height - (isCropping ? 66 : inset * 2))
+                        )
+                        let fittedRect = Self.aspectFitRect(
+                            imageSize: CGSize(width: cg.width, height: cg.height),
+                            in: availableRect
+                        )
+
+                        ZStack(alignment: .topLeading) {
+                            Image(nsImage: NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
+                                .resizable()
+                                .frame(width: fittedRect.width, height: fittedRect.height)
+                                .clipShape(RoundedRectangle(cornerRadius: isCropping ? 2 : 4))
+                                .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+                                .position(x: fittedRect.midX, y: fittedRect.midY)
+
+                            if isCropping {
+                                InteractiveCropOverlay(
+                                    imageRect: fittedRect,
+                                    cropRect: Binding(
+                                        get: { page.cropRect },
+                                        set: { newCrop in
+                                            store.updateSelectedScannedPage { $0.cropRect = newCrop }
+                                        }
+                                    )
+                                )
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+
+                    // Floating crop helper pill while Crop mode is active
+                    if isCropping {
+                        VStack {
+                            HStack(spacing: 8) {
+                                Label("Drag corners or edges to crop", systemImage: "crop")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 4)
+                                Button {
+                                    isAutoCropping = true
+                                    Task {
+                                        _ = await store.autoCropSelectedScannedPage()
+                                        isAutoCropping = false
+                                    }
+                                } label: {
+                                    Label(isAutoCropping ? "Detecting…" : "Auto-Detect", systemImage: "sparkles.rectangle.stack")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(isAutoCropping)
+
+                                Button("Reset") {
+                                    store.updateSelectedScannedPage { $0.cropRect = .full }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(page.cropRect.isFullImage)
+
+                                Button("Done") {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        isCropping = false
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(.regularMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1)))
+                            .padding(.top, 10)
+                            .padding(.horizontal, 14)
+
+                            Spacer()
+                        }
+                    }
                 } else {
                     VStack(spacing: 10) {
                         Image(systemName: "scanner")
@@ -124,7 +219,7 @@ public struct ScanStudioView: View {
                             .font(.system(size: 14.5, weight: .semibold))
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text("Place a page on the Flatbed or load sheets into the Top Feeder (ADF),\nchoose your resolution, and click Scan.")
+                        Text("Place a page on the Flatbed or load sheets into the Top Feeder (ADF),\nchoose your resolution and filter, and click Scan.")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -160,6 +255,12 @@ public struct ScanStudioView: View {
             }
             .padding(.horizontal, 18)
 
+            // Genius Scan-Style 5-Swatch Intensity & Quick Filter Bar (when a page is active)
+            if let page = selectedPage {
+                quickFilterDock(page)
+                    .padding(.horizontal, 18)
+            }
+
             // Multi-Page Filmstrip (appears once 1+ pages scanned)
             if !store.scannedPages.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -170,11 +271,11 @@ public struct ScanStudioView: View {
                                 store.selectedScannedPageID = page.id
                             } label: {
                                 VStack(spacing: 4) {
-                                    if let cg = ScanImageProcessor.renderProcessedCGImage(for: page) {
+                                    if let cg = ScanImageProcessor.renderProcessedCGImage(for: page, maxDimension: 180) {
                                         Image(nsImage: NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
                                             .resizable()
                                             .scaledToFill()
-                                            .frame(width: 54, height: 70)
+                                            .frame(width: 50, height: 64)
                                             .clipped()
                                             .clipShape(RoundedRectangle(cornerRadius: 5))
                                     }
@@ -197,24 +298,134 @@ public struct ScanStudioView: View {
                     }
                     .padding(.horizontal, 18)
                 }
-                .frame(height: 98)
+                .frame(height: 90)
             }
 
             // Status footer
             if let msg = exportBanner ?? store.scanProgressMessage {
-                HStack {
+                let isErr = exportBanner == nil && store.scanProgressIsError
+                HStack(alignment: .top, spacing: 6) {
+                    if isErr {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(PixmaTheme.dangerRed)
+                            .padding(.top, 1)
+                    }
                     Text(msg)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11.5, weight: isErr ? .medium : .regular))
+                        .foregroundStyle(isErr ? PixmaTheme.dangerRed : .secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                 }
                 .padding(.horizontal, 18)
                 .padding(.bottom, 10)
             } else {
-                Spacer().frame(height: 10)
+                Spacer().frame(height: 8)
             }
         }
+    }
+
+    // MARK: - Genius Scan-Style 5-Swatch Intensity + Filter Mode Bar
+
+    private func quickFilterDock(_ page: ScannedPage) -> some View {
+        VStack(spacing: 8) {
+            // Row 1: 5 Tonal Intensity Swatches (Darkest -> Lightest) + Quick "+ Scan" button
+            HStack(spacing: 12) {
+                Spacer(minLength: 0)
+
+                IntensitySwatchStrip(
+                    selection: Binding(
+                        get: { page.filterIntensity },
+                        set: { v in store.updateSelectedScannedPage { $0.filterIntensity = v } }
+                    ),
+                    swatchSize: 28,
+                    spacing: 10
+                )
+
+                Spacer(minLength: 0)
+
+                Button {
+                    exportBanner = nil
+                    Task { await store.startScan() }
+                } label: {
+                    Image(systemName: "plus.viewfinder")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 30, height: 30)
+                }
+                .buttonStyle(.borderedProminent)
+                .clipShape(Circle())
+                .disabled(store.selectedPrinter == nil || store.isScanning)
+                .help("Scan another page into this document")
+            }
+
+            // Row 2: Rotate | [B/W | Color | Gray | Photo] | Crop & Delete
+            HStack(spacing: 10) {
+                Button {
+                    store.updateSelectedScannedPage { $0.rotationDegrees = ($0.rotationDegrees + 90) % 360 }
+                } label: {
+                    Image(systemName: "rotate.right")
+                        .font(.system(size: 13, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Rotate Page 90° Clockwise")
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        isCropping.toggle()
+                    }
+                } label: {
+                    Image(systemName: "crop")
+                        .font(.system(size: 13, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .tint(isCropping || !page.cropRect.isFullImage ? Color.accentColor : nil)
+                .controlSize(.small)
+                .help(isCropping ? "Finish Cropping" : "Crop Page")
+
+                Picker("Filter", selection: Binding(
+                    get: { page.postColorMode },
+                    set: { v in store.updateSelectedScannedPage { $0.postColorMode = v } }
+                )) {
+                    ForEach(ScanPostColorMode.allCases) { mode in
+                        Text(mode.shortLabel).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 320)
+
+                if store.scannedPages.count > 1 {
+                    Button {
+                        store.applySelectedPageFilterToAllPages()
+                    } label: {
+                        Image(systemName: "square.stack.3d.up")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Apply current filter & intensity to all \(store.scannedPages.count) pages")
+                }
+
+                Button(role: .destructive) {
+                    isCropping = false
+                    store.deleteScannedPage(id: page.id)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 13, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Delete Page \(page.pageNumber)")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 
     private func scanPageHeaderText(_ page: ScannedPage) -> some View {
@@ -222,7 +433,8 @@ public struct ScanStudioView: View {
             Text("Page \(page.pageNumber) of \(store.scannedPages.count)")
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)
-            Text("· \(page.dpi) DPI · \(page.postColorMode.rawValue)")
+            let cropSuffix = page.cropRect.isFullImage ? "" : " · Cropped"
+            Text("· \(page.dpi) DPI · \(page.postColorMode.shortLabel) (\(Self.intensityLabel(page.filterIntensity)))\(cropSuffix)")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -232,6 +444,16 @@ public struct ScanStudioView: View {
 
     @ViewBuilder
     private func scanPageActionButtons(_ page: ScannedPage) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                isCropping.toggle()
+            }
+        } label: {
+            Label(isCropping ? "Done" : "Crop", systemImage: "crop")
+        }
+        .tint(isCropping ? Color.accentColor : nil)
+        .help("Toggle interactive page crop")
+
         Button {
             store.updateSelectedScannedPage { $0.rotationDegrees = ($0.rotationDegrees + 270) % 360 }
         } label: { Image(systemName: "rotate.left") }
@@ -250,20 +472,13 @@ public struct ScanStudioView: View {
             store.sendScannedPageToPrintStudio(page)
         } label: { Label("Print", systemImage: "printer") }
 
-        Button(role: .destructive) {
-            store.deleteScannedPage(id: page.id)
-        } label: { Image(systemName: "trash") }
+        Button {
+            openImageImportPanel()
+        } label: { Image(systemName: "photo.badge.plus") }
+            .help("Import another image into this scan batch")
     }
 
     // MARK: - Right: Scan Settings, CoreImage Adjustments & Export
-
-    private func shortToneLabel(_ mode: ScanPostColorMode) -> String {
-        switch mode {
-        case .color: return "Color"
-        case .grayscale: return "Gray"
-        case .documentBW: return "Doc B&W"
-        }
-    }
 
     private var controlsContent: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -310,13 +525,31 @@ public struct ScanStudioView: View {
                         }
                     }
 
-                    LabeledControl("Output Tone") {
-                        Picker("Output Tone", selection: $store.scanSettings.postColorMode) {
+                    LabeledControl("Default Filter") {
+                        Picker("Default Filter", selection: $store.scanSettings.postColorMode) {
                             ForEach(ScanPostColorMode.allCases) { m in
-                                Text(shortToneLabel(m)).tag(m)
+                                Text(m.shortLabel).tag(m)
                             }
                         }
                         .pickerStyle(.segmented)
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("Intensity")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        IntensitySwatchStrip(
+                            selection: $store.scanSettings.filterIntensity,
+                            swatchSize: 20,
+                            spacing: 6
+                        )
+                    }
+
+                    Toggle(isOn: $store.scanSettings.autoCropOnScan) {
+                        Text("Auto-Crop Page Edges")
+                            .font(.system(size: 12))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     LabeledControl("Content Type") {
@@ -341,29 +574,79 @@ public struct ScanStudioView: View {
                                 .lineLimit(1)
                             Spacer(minLength: 4)
                             Button("Reset") {
-                                store.updateSelectedScannedPage {
-                                    $0.brightness = 0
-                                    $0.contrast = 1.0
-                                    $0.rotationDegrees = 0
-                                    $0.postColorMode = .color
-                                }
+                                isCropping = false
+                                store.updateSelectedScannedPage { $0.resetEnhancements() }
                             }
                             .buttonStyle(.link)
                             .font(.system(size: 11))
                             .fixedSize(horizontal: true, vertical: false)
                         }
 
-                        LabeledControl("Tone") {
-                            Picker("Tone", selection: Binding(
+                        LabeledControl("Filter") {
+                            Picker("Filter", selection: Binding(
                                 get: { page.postColorMode },
                                 set: { v in store.updateSelectedScannedPage { $0.postColorMode = v } }
                             )) {
                                 ForEach(ScanPostColorMode.allCases) { m in
-                                    Text(shortToneLabel(m)).tag(m)
+                                    Text(m.shortLabel).tag(m)
                                 }
                             }
                             .pickerStyle(.segmented)
                         }
+
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Tone Level")
+                                    .font(.system(size: 11.5))
+                                Text(Self.intensityLabel(page.filterIntensity))
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            IntensitySwatchStrip(
+                                selection: Binding(
+                                    get: { page.filterIntensity },
+                                    set: { v in store.updateSelectedScannedPage { $0.filterIntensity = v } }
+                                ),
+                                swatchSize: 22,
+                                spacing: 6
+                            )
+                        }
+
+                        // Crop Quick Controls
+                        HStack(spacing: 6) {
+                            Text("Crop")
+                                .font(.system(size: 11.5))
+                            Spacer(minLength: 4)
+                            Button(isCropping ? "Done" : "Edit") {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    isCropping.toggle()
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+
+                            Button(isAutoCropping ? "…" : "Auto") {
+                                isAutoCropping = true
+                                Task {
+                                    _ = await store.autoCropSelectedScannedPage()
+                                    isAutoCropping = false
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(isAutoCropping)
+
+                            if !page.cropRect.isFullImage {
+                                Button("Full") {
+                                    store.updateSelectedScannedPage { $0.cropRect = .full }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+
+                        Divider()
 
                         VStack(alignment: .leading, spacing: 2) {
                             HStack {
@@ -387,6 +670,42 @@ public struct ScanStudioView: View {
                                 get: { page.contrast },
                                 set: { v in store.updateSelectedScannedPage { $0.contrast = v } }
                             ), in: 0.6...1.8)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text("Sharpness").font(.system(size: 11.5))
+                                Spacer()
+                                Text(String(format: "%.2f", page.sharpness)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                            }
+                            Slider(value: Binding(
+                                get: { page.sharpness },
+                                set: { v in store.updateSelectedScannedPage { $0.sharpness = v } }
+                            ), in: 0.0...1.5)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text("Straighten").font(.system(size: 11.5))
+                                Spacer()
+                                Text(String(format: "%+.1f°", page.straightenDegrees)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                            }
+                            Slider(value: Binding(
+                                get: { page.straightenDegrees },
+                                set: { v in store.updateSelectedScannedPage { $0.straightenDegrees = v } }
+                            ), in: -15.0...15.0)
+                        }
+
+                        if store.scannedPages.count > 1 {
+                            Button {
+                                store.applySelectedPageFilterToAllPages()
+                            } label: {
+                                Label("Apply Filter to All \(store.scannedPages.count) Pages", systemImage: "square.stack.3d.up")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .padding(.top, 2)
                         }
                     }
                 }
@@ -447,6 +766,7 @@ public struct ScanStudioView: View {
 
             // Primary Scan Button
             Button {
+                exportBanner = nil
                 Task { await store.startScan() }
             } label: {
                 HStack(spacing: 6) {
@@ -481,6 +801,7 @@ public struct ScanStudioView: View {
 
                         HStack(spacing: 8) {
                             Button("Clear All", role: .destructive) {
+                                isCropping = false
                                 store.scannedPages.removeAll()
                                 store.selectedScannedPageID = nil
                             }
@@ -501,12 +822,53 @@ public struct ScanStudioView: View {
         }
     }
 
+    // MARK: - Helpers & Panels
+
+    private static func intensityLabel(_ level: Int) -> String {
+        switch level {
+        case 1: return "Darkest"
+        case 2: return "Dark"
+        case 3: return "Balanced"
+        case 4: return "Light"
+        default: return "Lightest"
+        }
+    }
+
+    private static func aspectFitRect(imageSize: CGSize, in bounds: CGRect) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0, bounds.width > 0, bounds.height > 0 else {
+            return bounds
+        }
+        let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
+        let w = imageSize.width * scale
+        let h = imageSize.height * scale
+        return CGRect(
+            x: bounds.midX - w / 2,
+            y: bounds.midY - h / 2,
+            width: w,
+            height: h
+        )
+    }
+
     private func copySelectedPageToClipboard() {
         guard let page = selectedPage, let cg = ScanImageProcessor.renderProcessedCGImage(for: page) else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.writeObjects([NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))])
         exportBanner = "Copied Page \(page.pageNumber) to clipboard."
+    }
+
+    private func openImageImportPanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.jpeg, .png, .tiff, .heic, .bmp, .webP]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.message = "Select image(s) to enhance, crop, or combine with scanned pages"
+        if panel.runModal() == .OK {
+            exportBanner = nil
+            for url in panel.urls {
+                store.importImageIntoScanStudio(url: url)
+            }
+        }
     }
 
     private func saveScannedDocument() {
@@ -522,5 +884,202 @@ public struct ScanStudioView: View {
                 exportBanner = "Export failed: \(error.localizedDescription)"
             }
         }
+    }
+}
+
+// MARK: - 5-Level Tonal Intensity Swatch Selector (Darkest -> Lightest)
+
+private struct IntensitySwatchStrip: View {
+    @Binding var selection: Int
+    var swatchSize: CGFloat = 28
+    var spacing: CGFloat = 10
+
+    private static let levels: [(level: Int, gray: Double, label: String)] = [
+        (1, 0.13, "Level 1 — Darkest / Bold"),
+        (2, 0.34, "Level 2 — Dark"),
+        (3, 0.56, "Level 3 — Balanced"),
+        (4, 0.78, "Level 4 — Light"),
+        (5, 0.94, "Level 5 — Lightest / Clean"),
+    ]
+
+    var body: some View {
+        HStack(spacing: spacing) {
+            ForEach(Self.levels, id: \.level) { item in
+                let isSelected = selection == item.level
+                Button {
+                    selection = item.level
+                } label: {
+                    RoundedRectangle(cornerRadius: max(4, swatchSize * 0.22), style: .continuous)
+                        .fill(Color(white: item.gray))
+                        .frame(width: swatchSize, height: swatchSize)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: max(4, swatchSize * 0.22), style: .continuous)
+                                .strokeBorder(
+                                    isSelected ? Color.accentColor : Color.primary.opacity(0.22),
+                                    lineWidth: isSelected ? 2.4 : 1
+                                )
+                        )
+                        .shadow(color: isSelected ? Color.accentColor.opacity(0.32) : .black.opacity(0.12), radius: isSelected ? 4 : 1.5, y: 1)
+                        .scaleEffect(isSelected ? 1.07 : 1.0)
+                        .animation(.easeOut(duration: 0.12), value: isSelected)
+                }
+                .buttonStyle(.plain)
+                .help(item.label)
+            }
+        }
+    }
+}
+
+// MARK: - Interactive Draggable Corner & Edge Crop Overlay
+
+private struct InteractiveCropOverlay: View {
+    let imageRect: CGRect
+    @Binding var cropRect: ScanCropRect
+
+    @State private var dragStartCrop: ScanCropRect?
+
+    private enum Handle {
+        case topLeft, topRight, bottomLeft, bottomRight
+        case top, bottom, left, right
+        case move
+    }
+
+    private var pixelBox: CGRect {
+        let c = cropRect.clamped()
+        return CGRect(
+            x: imageRect.minX + c.x * imageRect.width,
+            y: imageRect.minY + c.y * imageRect.height,
+            width: c.width * imageRect.width,
+            height: c.height * imageRect.height
+        )
+    }
+
+    var body: some View {
+        let box = pixelBox
+        ZStack(alignment: .topLeading) {
+            // Dimmed mask outside the selected crop box
+            Path { path in
+                path.addRect(imageRect)
+                path.addRect(box)
+            }
+            .fill(Color.black.opacity(0.48), style: FillStyle(eoFill: true))
+            .allowsHitTesting(false)
+
+            // Interior drag-to-move region + rule-of-thirds grid + border
+            ZStack {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(dragGesture(for: .move))
+
+                // Rule of thirds guides
+                Path { p in
+                    let w = box.width
+                    let h = box.height
+                    p.move(to: CGPoint(x: w / 3, y: 0))
+                    p.addLine(to: CGPoint(x: w / 3, y: h))
+                    p.move(to: CGPoint(x: 2 * w / 3, y: 0))
+                    p.addLine(to: CGPoint(x: 2 * w / 3, y: h))
+                    p.move(to: CGPoint(x: 0, y: h / 3))
+                    p.addLine(to: CGPoint(x: w, y: h / 3))
+                    p.move(to: CGPoint(x: 0, y: 2 * h / 3))
+                    p.addLine(to: CGPoint(x: w, y: 2 * h / 3))
+                }
+                .stroke(Color.white.opacity(0.32), lineWidth: 0.75)
+                .allowsHitTesting(false)
+
+                Rectangle()
+                    .strokeBorder(Color.white, lineWidth: 1.8)
+                    .allowsHitTesting(false)
+            }
+            .frame(width: box.width, height: box.height)
+            .position(x: box.midX, y: box.midY)
+
+            // Edge midpoint handles
+            edgeHandle(at: CGPoint(x: box.midX, y: box.minY), horizontal: true, handle: .top)
+            edgeHandle(at: CGPoint(x: box.midX, y: box.maxY), horizontal: true, handle: .bottom)
+            edgeHandle(at: CGPoint(x: box.minX, y: box.midY), horizontal: false, handle: .left)
+            edgeHandle(at: CGPoint(x: box.maxX, y: box.midY), horizontal: false, handle: .right)
+
+            // Corner handles
+            cornerHandle(at: CGPoint(x: box.minX, y: box.minY), handle: .topLeft)
+            cornerHandle(at: CGPoint(x: box.maxX, y: box.minY), handle: .topRight)
+            cornerHandle(at: CGPoint(x: box.minX, y: box.maxY), handle: .bottomLeft)
+            cornerHandle(at: CGPoint(x: box.maxX, y: box.maxY), handle: .bottomRight)
+        }
+        .coordinateSpace(name: "cropCanvas")
+    }
+
+    private func cornerHandle(at pt: CGPoint, handle: Handle) -> some View {
+        Circle()
+            .fill(Color.white)
+            .overlay(Circle().strokeBorder(Color.accentColor, lineWidth: 2.2))
+            .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
+            .frame(width: 15, height: 15)
+            .padding(6)
+            .contentShape(Rectangle())
+            .position(pt)
+            .gesture(dragGesture(for: handle))
+    }
+
+    private func edgeHandle(at pt: CGPoint, horizontal: Bool, handle: Handle) -> some View {
+        Capsule()
+            .fill(Color.white)
+            .overlay(Capsule().strokeBorder(Color.black.opacity(0.35), lineWidth: 0.75))
+            .frame(width: horizontal ? 24 : 5, height: horizontal ? 5 : 24)
+            .padding(7)
+            .contentShape(Rectangle())
+            .position(pt)
+            .gesture(dragGesture(for: handle))
+    }
+
+    private func dragGesture(for handle: Handle) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named("cropCanvas"))
+            .onChanged { value in
+                guard imageRect.width > 1, imageRect.height > 1 else { return }
+                let start = dragStartCrop ?? cropRect.clamped()
+                if dragStartCrop == nil { dragStartCrop = start }
+
+                let dx = Double(value.translation.width / imageRect.width)
+                let dy = Double(value.translation.height / imageRect.height)
+                let minSpan = 0.08
+
+                var x0 = start.x
+                var y0 = start.y
+                var x1 = start.x + start.width
+                var y1 = start.y + start.height
+
+                switch handle {
+                case .move:
+                    let nx = max(0, min(start.x + dx, 1.0 - start.width))
+                    let ny = max(0, min(start.y + dy, 1.0 - start.height))
+                    cropRect = ScanCropRect(x: nx, y: ny, width: start.width, height: start.height)
+                    return
+                case .topLeft:
+                    x0 = max(0, min(x0 + dx, x1 - minSpan))
+                    y0 = max(0, min(y0 + dy, y1 - minSpan))
+                case .topRight:
+                    x1 = min(1, max(x1 + dx, x0 + minSpan))
+                    y0 = max(0, min(y0 + dy, y1 - minSpan))
+                case .bottomLeft:
+                    x0 = max(0, min(x0 + dx, x1 - minSpan))
+                    y1 = min(1, max(y1 + dy, y0 + minSpan))
+                case .bottomRight:
+                    x1 = min(1, max(x1 + dx, x0 + minSpan))
+                    y1 = min(1, max(y1 + dy, y0 + minSpan))
+                case .top:
+                    y0 = max(0, min(y0 + dy, y1 - minSpan))
+                case .bottom:
+                    y1 = min(1, max(y1 + dy, y0 + minSpan))
+                case .left:
+                    x0 = max(0, min(x0 + dx, x1 - minSpan))
+                case .right:
+                    x1 = min(1, max(x1 + dx, x0 + minSpan))
+                }
+
+                cropRect = ScanCropRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0).clamped()
+            }
+            .onEnded { _ in
+                dragStartCrop = nil
+            }
     }
 }

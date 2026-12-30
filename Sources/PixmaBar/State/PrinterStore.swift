@@ -289,6 +289,7 @@ public final class PrinterStore {
     }
     public var activeScanJobID: Int?
     public var scanProgressMessage: String?
+    public var scanProgressIsError: Bool = false
     public var scanValidationResult: WSDScanTicketValidation?
 
     // MARK: - Remote UI (Admin & Maintenance) State
@@ -709,16 +710,28 @@ public final class PrinterStore {
                     } else if let current = self.selectedPrinter,
                               let updated = printers.first(where: { $0.id == current.id || $0.name == current.name || ($0.ipv4 != nil && $0.ipv4 == current.ipv4) }) {
                         let gainedNewIP = (current.ipv4 == nil && updated.ipv4 != nil)
+                        let ipChanged = (updated.preferredAddress != current.preferredAddress)
                         var merged = updated
-                        merged.wsdMetadataURL = updated.wsdMetadataURL ?? current.wsdMetadataURL
-                        merged.wsdPrintURL = updated.wsdPrintURL ?? current.wsdPrintURL
-                        merged.wsdScanURL = updated.wsdScanURL ?? current.wsdScanURL
-                        merged.wsdFaxURL = updated.wsdFaxURL ?? current.wsdFaxURL
+                        merged.wsdMetadataURL = ipChanged ? updated.wsdMetadataURL : (updated.wsdMetadataURL ?? current.wsdMetadataURL)
+                        merged.wsdPrintURL = ipChanged ? updated.wsdPrintURL : (updated.wsdPrintURL ?? current.wsdPrintURL)
+                        merged.wsdScanURL = ipChanged ? updated.wsdScanURL : (updated.wsdScanURL ?? current.wsdScanURL)
+                        merged.wsdFaxURL = ipChanged ? updated.wsdFaxURL : (updated.wsdFaxURL ?? current.wsdFaxURL)
                         self.selectedPrinter = merged
                         self.saveLastKnownPrinter(merged)
-                        if gainedNewIP || self.telemetry.operationalState == .offline || self.telemetry.operationalState == .unknown {
+                        if ipChanged {
+                            self.subscribedPrinterKey = nil
+                            self.hasFetchedIconForHost = nil
+                        }
+                        if gainedNewIP || ipChanged || self.telemetry.operationalState == .offline || self.telemetry.operationalState == .unknown {
                             Task { await self.refreshAll(includeExtended: true) }
                         }
+                    } else if let current = self.selectedPrinter,
+                              self.telemetry.operationalState == .offline,
+                              let live = printers.first(where: { $0.preferredAddress != current.preferredAddress }) {
+                        // Current printer (e.g. stale manual IP after DHCP lease change) is offline,
+                        // while Bonjour found a live Canon printer on the LAN — auto-recover to it!
+                        self.adoptDiscoveredPrinter(live, clearStaleManualHost: true)
+                        Task { await self.refreshAll(includeExtended: true) }
                     }
                 }
             }
@@ -764,14 +777,30 @@ public final class PrinterStore {
         }
     }
 
+    private func adoptDiscoveredPrinter(_ printer: DiscoveredPrinter, clearStaleManualHost: Bool) {
+        let hostChanged = selectedPrinter?.preferredAddress != printer.preferredAddress
+        selectedPrinter = printer
+        saveLastKnownPrinter(printer)
+        if clearStaleManualHost {
+            let trimmed = manualHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed != printer.preferredAddress {
+                manualHostInput = ""
+            }
+        }
+        if hostChanged {
+            subscribedPrinterKey = nil
+            hasFetchedIconForHost = nil
+        }
+    }
+
     public func rescanNetwork() async {
         lastErrorMessage = nil
         localNetworkBlocked = false
         let found = await BonjourDiscovery.discoverOnce(timeoutSeconds: 2.5)
         if !found.isEmpty {
             discoveredPrinters = found
-            if selectedPrinter == nil || telemetry.operationalState == .offline {
-                selectedPrinter = found.first
+            if let first = found.first, selectedPrinter == nil || telemetry.operationalState == .offline {
+                adoptDiscoveredPrinter(first, clearStaleManualHost: true)
             }
         }
         await refreshAll(includeExtended: true, userInitiated: true)
@@ -980,7 +1009,7 @@ public final class PrinterStore {
 
     // MARK: - Full Non-Destructive Telemetry Refresh
 
-    public func refreshAll(includeExtended: Bool = false, userInitiated: Bool = false) async {
+    public func refreshAll(includeExtended: Bool = false, userInitiated: Bool = false, allowFailover: Bool = true) async {
         guard !isSystemSleeping else { return }
         if isRefreshInFlight && !userInitiated && !includeExtended {
             return
@@ -1126,7 +1155,19 @@ public final class PrinterStore {
             rescheduleSyncLoopsIfNeeded()
         }
 
-        guard isReachable else { return }
+        guard isReachable else {
+            // If current host (e.g. stale manual IP after router DHCP lease change) is unreachable,
+            // auto-failover once to any live Bonjour-discovered printer at a different address.
+            let failedAddress = printer.preferredAddress
+            if allowFailover,
+               !localNetworkBlocked,
+               let fallback = discoveredPrinters.first(where: { $0.hasValidNetworkAddress && $0.preferredAddress != failedAddress }) {
+                adoptDiscoveredPrinter(fallback, clearStaleManualHost: true)
+                isRefreshInFlight = false
+                await refreshAll(includeExtended: true, userInitiated: userInitiated, allowFailover: false)
+            }
+            return
+        }
 
         // Once confirmed reachable, stop the 6 background Bonjour browsers cleanly
         discoveryAutoStopTask?.cancel()
@@ -1739,8 +1780,10 @@ public final class PrinterStore {
             let caps = telemetry.scannerCapabilities ?? .mx490Default
             let res = try await wsd.validateScanTicket(printer: printer, settings: scanSettings, capabilities: caps)
             scanValidationResult = res
+            scanProgressIsError = false
             scanProgressMessage = "Validated: \(res.pixelsPerLine) × \(res.numberOfLines) px"
         } catch {
+            scanProgressIsError = true
             scanProgressMessage = "Validation error: \(error.localizedDescription)"
         }
     }
@@ -1748,7 +1791,11 @@ public final class PrinterStore {
     public func startScan() async {
         guard let printer = selectedPrinter, !isScanning else { return }
         isScanning = true
+        scanProgressIsError = false
         scanProgressMessage = "Initializing WSD Scan (\(scanSettings.source.rawValue), \(scanSettings.dpi.rawValue) DPI)…"
+        var createdJobID: Int?
+        var completedNormally = false
+
         defer {
             isScanning = false
             activeScanJobID = nil
@@ -1757,12 +1804,14 @@ public final class PrinterStore {
         let caps = telemetry.scannerCapabilities ?? .mx490Default
         do {
             let handle = try await wsd.createScanJob(printer: printer, settings: scanSettings, capabilities: caps)
+            createdJobID = handle.jobID
             activeScanJobID = handle.jobID
 
             let maxPages = (scanSettings.source == .adf && scanSettings.scanAllADFPages) ? 50 : 1
             var acquiredInBatch = 0
 
             for pageIdx in 1...maxPages {
+                try Task.checkCancellation()
                 scanProgressMessage = scanSettings.source == .adf
                     ? "Scanning ADF sheet \(pageIdx)…"
                     : "Scanning flatbed at \(scanSettings.dpi.rawValue) DPI…"
@@ -1773,12 +1822,22 @@ public final class PrinterStore {
                         jobToken: handle.jobToken,
                         documentName: "scan_\(pageIdx).jpg"
                     )
-                    let page = ScannedPage(
+                    var page = ScannedPage(
                         pageNumber: scannedPages.count + 1,
                         rawJPEGData: jpegData,
                         dpi: scanSettings.dpi.rawValue,
-                        postColorMode: scanSettings.postColorMode
+                        postColorMode: scanSettings.postColorMode,
+                        filterIntensity: scanSettings.filterIntensity
                     )
+                    if scanSettings.autoCropOnScan {
+                        let pageSnapshot = page
+                        let detected = await Task.detached(priority: .userInitiated) {
+                            ScanImageProcessor.detectDocumentCropRect(for: pageSnapshot)
+                        }.value
+                        if let detected {
+                            page.cropRect = detected
+                        }
+                    }
                     scannedPages.append(page)
                     selectedScannedPageID = page.id
                     acquiredInBatch += 1
@@ -1786,10 +1845,10 @@ public final class PrinterStore {
                     break
                 }
             }
-            scanProgressMessage = acquiredInBatch > 0
-                ? "Acquired \(acquiredInBatch) page\(acquiredInBatch == 1 ? "" : "s")."
-                : "No pages returned (check document in \(scanSettings.source.rawValue))."
+            completedNormally = true
             if acquiredInBatch > 0 {
+                scanProgressIsError = false
+                scanProgressMessage = "Acquired \(acquiredInBatch) page\(acquiredInBatch == 1 ? "" : "s")."
                 usageStore.recordScan(UsageScanRecord(
                     printerKey: currentPrinterKey,
                     source: scanSettings.source.rawValue,
@@ -1798,24 +1857,110 @@ public final class PrinterStore {
                     colorMode: scanSettings.postColorMode.rawValue
                 ))
                 usageDatabase = usageStore.snapshot()
+            } else {
+                scanProgressIsError = true
+                scanProgressMessage = "No pages returned (check document in \(scanSettings.source.rawValue))."
             }
+        } catch WSDError.scannerNotAcceptingJobs {
+            let liveCaps = try? await wsd.getScannerElements(printer: printer)
+            if let liveCaps { telemetry.scannerCapabilities = liveCaps }
+            let liveState = (liveCaps?.state ?? telemetry.scannerCapabilities?.state ?? "").lowercased()
+            scanProgressIsError = true
+            if scanSettings.source == .adf && liveState == "idle" {
+                scanProgressMessage = "Feeder (ADF) appears empty — load sheets into the top feeder and try again."
+            } else {
+                scanProgressMessage = "Scanner is busy (Processing) and not accepting jobs. Wait a moment, or press Stop on the Canon MX490 if a prior scan is stuck."
+            }
+        } catch is CancellationError {
+            scanProgressIsError = false
+            scanProgressMessage = "Scan canceled."
         } catch {
+            scanProgressIsError = true
             scanProgressMessage = "Scan error: \(error.localizedDescription)"
+        }
+
+        // Prevent leaving an orphaned WSD scan job locking the MX490 in Processing state if retrieval failed/canceled
+        if !completedNormally, let jid = createdJobID {
+            try? await wsd.cancelScanJob(printer: printer, jobID: jid)
+        }
+
+        // Refresh live scanner state badge immediately after scan attempt
+        if let updatedCaps = try? await wsd.getScannerElements(printer: printer) {
+            telemetry.scannerCapabilities = updatedCaps
         }
     }
 
     public func cancelActiveScan() async {
         guard let printer = selectedPrinter, let jid = activeScanJobID else { return }
         try? await wsd.cancelScanJob(printer: printer, jobID: jid)
+        scanProgressIsError = false
         scanProgressMessage = "Canceled scan job #\(jid)."
         isScanning = false
         activeScanJobID = nil
+        if let updatedCaps = try? await wsd.getScannerElements(printer: printer) {
+            telemetry.scannerCapabilities = updatedCaps
+        }
     }
 
     public func updateSelectedScannedPage(_ transform: (inout ScannedPage) -> Void) {
         guard let id = selectedScannedPageID,
               let idx = scannedPages.firstIndex(where: { $0.id == id }) else { return }
         transform(&scannedPages[idx])
+    }
+
+    public func applySelectedPageFilterToAllPages() {
+        guard let id = selectedScannedPageID,
+              let src = scannedPages.first(where: { $0.id == id }) else { return }
+        for i in scannedPages.indices {
+            scannedPages[i].postColorMode = src.postColorMode
+            scannedPages[i].filterIntensity = src.filterIntensity
+            scannedPages[i].brightness = src.brightness
+            scannedPages[i].contrast = src.contrast
+            scannedPages[i].sharpness = src.sharpness
+        }
+        scanProgressIsError = false
+        scanProgressMessage = "Applied \(src.postColorMode.shortLabel) (level \(src.filterIntensity)/5) to all \(scannedPages.count) pages."
+    }
+
+    public func autoCropSelectedScannedPage() async -> Bool {
+        guard let id = selectedScannedPageID,
+              let page = scannedPages.first(where: { $0.id == id }) else { return false }
+        let detected = await Task.detached(priority: .userInitiated) {
+            ScanImageProcessor.detectDocumentCropRect(for: page)
+        }.value
+        guard let detected,
+              let idx = scannedPages.firstIndex(where: { $0.id == id }) else {
+            scanProgressIsError = false
+            scanProgressMessage = "Page already fills the frame — drag crop handles to trim manually."
+            return false
+        }
+        scannedPages[idx].cropRect = detected
+        scanProgressIsError = false
+        scanProgressMessage = "Auto-detected page edges (\(Int((detected.width * 100).rounded()))% × \(Int((detected.height * 100).rounded()))%)."
+        return true
+    }
+
+    public func importImageIntoScanStudio(url: URL) {
+        guard let rawData = try? Data(contentsOf: url),
+              let img = NSImage(data: rawData),
+              let tiff = img.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let jpegData = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.94]) else {
+            scanProgressIsError = true
+            scanProgressMessage = "Could not load image \(url.lastPathComponent)."
+            return
+        }
+        let page = ScannedPage(
+            pageNumber: scannedPages.count + 1,
+            rawJPEGData: jpegData,
+            dpi: scanSettings.dpi.rawValue,
+            postColorMode: scanSettings.postColorMode,
+            filterIntensity: scanSettings.filterIntensity
+        )
+        scannedPages.append(page)
+        selectedScannedPageID = page.id
+        scanProgressIsError = false
+        scanProgressMessage = "Imported \(url.lastPathComponent) as Page \(page.pageNumber)."
     }
 
     public func deleteScannedPage(id: UUID) {

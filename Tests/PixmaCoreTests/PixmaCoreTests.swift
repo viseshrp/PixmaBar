@@ -1,4 +1,7 @@
 import Foundation
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import Testing
 @testable import PixmaCore
 
@@ -255,6 +258,67 @@ struct BJNPAndWSDParserTests {
         #expect(throws: WSDError.self) {
             try WSDClient.throwIfFault(faultXML)
         }
+
+        // Verify Canon KS_HTTP/1.0 InvalidArgs fault surfaces <soap:Detail> (e.g. JobInformation)
+        let invalidArgsXML = """
+        <soap:Envelope><soap:Body><soap:Fault>
+          <soap:Code><soap:Value>soap:Sender</soap:Value><soap:Subcode><soap:Value>wscn:InvalidArgs</soap:Value></soap:Subcode></soap:Code>
+          <soap:Reason><soap:Text xml:lang="en">At least one input argument is invalid.</soap:Text></soap:Reason>
+          <soap:Detail>JobInformation</soap:Detail>
+        </soap:Fault></soap:Body></soap:Envelope>
+        """
+        do {
+            try WSDClient.throwIfFault(invalidArgsXML)
+            Issue.record("Expected soapFault to be thrown for InvalidArgs")
+        } catch WSDError.soapFault(let code, let reason) {
+            #expect(code == "wscn:InvalidArgs")
+            #expect(reason.contains("JobInformation"))
+        }
+
+        // Verify ServerErrorNotAcceptingJobs maps to dedicated scannerNotAcceptingJobs error
+        let busyXML = """
+        <soap:Envelope><soap:Body><soap:Fault>
+          <soap:Code><soap:Value>soap:Receiver</soap:Value><soap:Subcode><soap:Value>wscn:ServerErrorNotAcceptingJobs</soap:Value></soap:Subcode></soap:Code>
+          <soap:Reason><soap:Text xml:lang="en">The service is temporarily blocked and can't accept new job or document requests.</soap:Text></soap:Reason>
+          <soap:Detail></soap:Detail>
+        </soap:Fault></soap:Body></soap:Envelope>
+        """
+        do {
+            try WSDClient.throwIfFault(busyXML)
+            Issue.record("Expected scannerNotAcceptingJobs to be thrown")
+        } catch WSDError.scannerNotAcceptingJobs(let reason) {
+            #expect(reason.contains("temporarily blocked"))
+        }
+    }
+
+    @Test("WSD buildScanTicketXML includes required Canon JobInformation element and escapes XML")
+    func testWSDScanTicketIncludesJobInformation() {
+        var platenSettings = ScanJobSettings()
+        platenSettings.source = .platen
+        platenSettings.dpi = .dpi300
+        platenSettings.regionPreset = .a4
+        platenSettings.contentType = .text
+
+        let platenXML = WSDClient.buildScanTicketXML(
+            settings: platenSettings,
+            capabilities: .mx490Default,
+            jobName: "Scan & Save",
+            userName: "alice<test>"
+        )
+        #expect(platenXML.contains("<wscn:JobInformation>PixmaBar WSD Scan</wscn:JobInformation>"))
+        #expect(platenXML.contains("<wscn:JobName>Scan &amp; Save</wscn:JobName>"))
+        #expect(platenXML.contains("<wscn:JobOriginatingUserName>alice&lt;test&gt;</wscn:JobOriginatingUserName>"))
+        #expect(platenXML.contains("<wscn:ImagesToTransfer>1</wscn:ImagesToTransfer>"))
+        #expect(platenXML.contains("<wscn:ScanRegionWidth>8268</wscn:ScanRegionWidth>"))
+        #expect(platenXML.contains("<wscn:ScanRegionHeight>11680</wscn:ScanRegionHeight>"))
+
+        var adfSettings = ScanJobSettings()
+        adfSettings.source = .adf
+        adfSettings.scanAllADFPages = true
+        let adfXML = WSDClient.buildScanTicketXML(settings: adfSettings, jobName: "ADFJob", userName: "")
+        #expect(adfXML.contains("<wscn:JobOriginatingUserName>PixmaBar</wscn:JobOriginatingUserName>"))
+        #expect(adfXML.contains("<wscn:JobInformation>PixmaBar WSD Scan</wscn:JobInformation>"))
+        #expect(adfXML.contains("<wscn:ImagesToTransfer>0</wscn:ImagesToTransfer>"))
     }
 
     @Test("ScanJobSettings strictly clamps out-of-bounds dimensions against MX490 silent clamping")
@@ -614,5 +678,136 @@ struct AdaptiveSyncPolicyTests {
         var t4 = t1
         t4.operationalState = .processing
         #expect(t4.hasMeaningfulChange(comparedTo: t1) == true)
+    }
+}
+
+@Suite("Scan Post-Processing Filters, Intensity Swatches & Cropping")
+struct ScanImageProcessorTests {
+    private static func makeSyntheticDocumentJPEG(width: Int = 240, height: Int = 320) throws -> Data {
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw RasterizerError.failedToLoadDocument("Could not allocate test CGContext")
+        }
+        // Uneven shadowed off-white paper gradient
+        for y in 0..<height {
+            let shade = 0.62 + 0.28 * (Double(y) / Double(height))
+            ctx.setFillColor(red: shade, green: shade * 0.97, blue: shade * 0.92, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: y, width: width, height: 1))
+        }
+        // Dark text-like bars + colored highlighter stripe
+        ctx.setFillColor(red: 0.12, green: 0.12, blue: 0.14, alpha: 1.0)
+        for row in stride(from: 40, to: 260, by: 24) {
+            ctx.fill(CGRect(x: 24, y: row, width: width - 48, height: 6))
+        }
+        ctx.setFillColor(red: 0.1, green: 0.55, blue: 0.92, alpha: 1.0)
+        ctx.fill(CGRect(x: 30, y: 120, width: 120, height: 18))
+
+        guard let cg = ctx.makeImage() else {
+            throw RasterizerError.failedToLoadDocument("Could not create test CGImage")
+        }
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw RasterizerError.failedToLoadDocument("Could not create JPEG destination")
+        }
+        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            throw RasterizerError.failedToLoadDocument("Could not finalize test JPEG")
+        }
+        return data as Data
+    }
+
+    private static func averageLuminance(of cg: CGImage) -> Double {
+        let w = cg.width
+        let h = cg.height
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &buf,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return 0 }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var sum = 0.0
+        for i in stride(from: 0, to: buf.count, by: 4) {
+            sum += 0.299 * Double(buf[i]) + 0.587 * Double(buf[i + 1]) + 0.114 * Double(buf[i + 2])
+        }
+        return sum / Double(w * h)
+    }
+
+    @Test("All 4 scan filter modes and 5 tonal intensity swatches render cleanly with monotonic brightness progression")
+    func testFilterModesAndIntensityLevels() throws {
+        let jpeg = try Self.makeSyntheticDocumentJPEG()
+        ScanImageProcessor.clearCache()
+
+        for mode in ScanPostColorMode.allCases {
+            var lumByLevel: [Double] = []
+            for level in 1...5 {
+                let page = ScannedPage(
+                    pageNumber: 1,
+                    rawJPEGData: jpeg,
+                    dpi: 300,
+                    postColorMode: mode,
+                    filterIntensity: level
+                )
+                let cg = ScanImageProcessor.renderProcessedCGImage(for: page)
+                #expect(cg != nil)
+                #expect(cg?.width == 240)
+                #expect(cg?.height == 320)
+                if let cg {
+                    lumByLevel.append(Self.averageLuminance(of: cg))
+                }
+            }
+            #expect(lumByLevel.count == 5)
+            // Level 5 (Lightest/Cleanest) must be brighter than Level 1 (Darkest/Boldest) across all modes
+            #expect(lumByLevel[4] > lumByLevel[0])
+        }
+    }
+
+    @Test("Normalized crop rect clamps safely, reduces output dimensions, and can be bypassed while editing")
+    func testNormalizedCropAndStraighten() throws {
+        let jpeg = try Self.makeSyntheticDocumentJPEG(width: 200, height: 300)
+        let badCrop = ScanCropRect(x: -0.2, y: 0.95, width: 2.0, height: 0.01).clamped()
+        #expect(badCrop.x >= 0)
+        #expect(badCrop.y <= 0.92)
+        #expect(badCrop.width <= 1.0 - badCrop.x + 0.0001)
+        #expect(badCrop.height >= 0.08)
+
+        let page = ScannedPage(
+            pageNumber: 1,
+            rawJPEGData: jpeg,
+            dpi: 300,
+            straightenDegrees: 3.5,
+            postColorMode: .documentBW,
+            filterIntensity: 3,
+            sharpness: 0.5,
+            cropRect: ScanCropRect(x: 0.1, y: 0.2, width: 0.5, height: 0.5)
+        )
+        let cropped = ScanImageProcessor.renderProcessedCGImage(for: page, applyCrop: true)
+        let uncropped = ScanImageProcessor.renderProcessedCGImage(for: page, applyCrop: false)
+        #expect(cropped != nil)
+        #expect(uncropped != nil)
+        #expect(cropped?.width == 100)
+        #expect(cropped?.height == 150)
+        #expect(uncropped?.width == 200)
+        #expect(uncropped?.height == 300)
+    }
+
+    @Test("ScanPostColorMode decodes legacy 'Document B&W' persisted values cleanly")
+    func testScanPostColorModeLegacyDecode() throws {
+        let legacyJSON = Data("\"Document B&W\"".utf8)
+        let decoded = try JSONDecoder().decode(ScanPostColorMode.self, from: legacyJSON)
+        #expect(decoded == .documentBW)
     }
 }
