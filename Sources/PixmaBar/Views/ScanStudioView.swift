@@ -3592,34 +3592,6 @@ private struct GoogleDriveUploadSheet: View {
 
     private var setupSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if store.googleDriveHasLegacyKeychainItems {
-                GlassCard(padding: 12) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("ONE-TIME KEYCHAIN MIGRATION", systemImage: "key.fill")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .tracking(0.6)
-                            .foregroundStyle(PixmaTheme.warnAmber)
-                        Text("PixmaBar now saves OAuth credentials in a private local 0600 file so updates never trigger macOS Keychain prompts again. Migrate your existing Keychain credentials once below:")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        HStack(spacing: 8) {
-                            Button("Migrate Existing Credentials Once") {
-                                _ = store.migrateGoogleDriveFromLegacyKeychain()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-
-                            Button("Clear Old Keychain Items") {
-                                store.dismissLegacyGoogleDriveKeychainItems()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                }
-            }
-
             GlassCard(padding: 12) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {

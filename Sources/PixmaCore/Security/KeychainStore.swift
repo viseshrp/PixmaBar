@@ -1,15 +1,13 @@
 import Foundation
-import Security
 
 /// Owner-only (`0600`) local credential vault storing Canon Remote UI `ADMIN` passwords and Google Drive
-/// OAuth credentials/tokens without triggering macOS Login Keychain password prompts on ad-hoc signed rebuilds.
+/// OAuth credentials/tokens with ZERO macOS Login Keychain API calls.
 ///
-/// Why not legacy macOS Login Keychain for ad-hoc signed apps?
-/// Ad-hoc signed macOS apps (`codesign --sign -`) get a new `cdhash` on every build/release. macOS binds
-/// legacy Keychain item ACLs to that `cdhash`, causing repeated password prompts on every launch after an
-/// update even if the user clicked "Always Allow". Storing secrets in an owner-only (`0600`) file inside
-/// `~/Library/Application Support/PixmaBar/` (under FileVault + POSIX user isolation, matching `gh`, `gcloud`,
-/// `aws`, and `rclone`) eliminates prompts permanently across upgrades.
+/// Ad-hoc signed macOS builds (`codesign --sign -`) receive a new `cdhash` on every build/release,
+/// which invalidates legacy macOS Login Keychain ACLs and triggers repeated password prompts on startup
+/// (even for metadata-only `SecItemCopyMatching` queries). Using a pure Foundation `0600` file inside
+/// `~/Library/Application Support/PixmaBar/` (under FileVault + POSIX user isolation, matching `gh`,
+/// `gcloud`, `aws`, and `rclone`) guarantees zero Keychain prompts across all builds and releases.
 public enum KeychainStore {
     public static let defaultService = "com.pixmabar.canon-rui-admin"
 
@@ -136,7 +134,6 @@ public enum KeychainStore {
 
     public static func deletePassword(account: String, service: String = defaultService) {
         sharedVault.deleteData(account: account, service: service)
-        deleteLegacyKeychainItem(account: account, service: service)
     }
 
     public static func saveData(_ data: Data, account: String, service: String = defaultService) -> Bool {
@@ -149,61 +146,5 @@ public enum KeychainStore {
 
     public static func deleteData(account: String, service: String = defaultService) {
         sharedVault.deleteData(account: account, service: service)
-        deleteLegacyKeychainItem(account: account, service: service)
-    }
-
-    // MARK: - Opt-In Legacy macOS Keychain Migration (NEVER called automatically on startup)
-
-    /// Metadata-only check (`kSecReturnAttributes` without `kSecReturnData`) that detects whether a legacy
-    /// macOS Login Keychain entry exists WITHOUT triggering any Keychain password prompt.
-    public static func hasLegacyKeychainItem(account: String, service: String = defaultService) -> Bool {
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-            kSecReturnAttributes: true,
-            kSecMatchLimit: kSecMatchLimitOne,
-        ]
-        var result: AnyObject?
-        return SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess
-    }
-
-    /// Explicitly migrates an existing legacy macOS Login Keychain item into the `0600` local vault when
-    /// triggered by the user, and optionally removes the legacy Keychain item afterward so prompts stop forever.
-    @discardableResult
-    public static func migrateLegacyKeychainItem(
-        account: String,
-        service: String = defaultService,
-        removeAfterMigration: Bool = true
-    ) -> Bool {
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-            kSecReturnData: true,
-            kSecMatchLimit: kSecMatchLimitOne,
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
-            return false
-        }
-        guard sharedVault.saveData(data, account: account, service: service) else {
-            return false
-        }
-        if removeAfterMigration {
-            deleteLegacyKeychainItem(account: account, service: service)
-        }
-        return true
-    }
-
-    /// Removes a legacy macOS Login Keychain item silently (does not prompt).
-    public static func deleteLegacyKeychainItem(account: String, service: String = defaultService) {
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-        ]
-        SecItemDelete(query as CFDictionary)
     }
 }

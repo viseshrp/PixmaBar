@@ -105,31 +105,6 @@ public struct SettingsView: View {
                     )
                 }
 
-                if store.googleDriveHasLegacyKeychainItems {
-                    HStack(spacing: 8) {
-                        Image(systemName: "key.fill")
-                            .foregroundStyle(PixmaTheme.warnAmber)
-                        Text("Found existing credentials in legacy macOS Keychain. Migrate once to stop startup password prompts permanently.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                        Button("Migrate Once") {
-                            _ = store.migrateGoogleDriveFromLegacyKeychain()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-
-                        Button("Clear Old") {
-                            store.dismissLegacyGoogleDriveKeychainItems()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    .padding(8)
-                    .background(PixmaTheme.warnAmber.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-
                 if store.googleDriveSignedIn {
                     HStack(spacing: 8) {
                         Picker("Default Folder", selection: $store.selectedGoogleDriveFolderID) {

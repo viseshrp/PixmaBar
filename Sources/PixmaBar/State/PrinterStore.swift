@@ -348,7 +348,6 @@ public final class PrinterStore {
     public var googleDriveClientIDPreview: String?
     public var googleDriveSignedIn: Bool = false
     public var googleDriveHasFullDriveScope: Bool = false
-    public var googleDriveHasLegacyKeychainItems: Bool = false
     public var googleDriveAccountEmail: String?
     public var googleDriveFolders: [GoogleDriveFolder] = [.myDriveRoot]
     public var selectedGoogleDriveFolderID: String {
@@ -2851,41 +2850,6 @@ public final class PrinterStore {
             googleDriveHasFullDriveScope = false
             googleDriveAccountEmail = nil
         }
-
-        // Metadata-only check (never prompts for Keychain password) so existing users can opt-in to 1-time migration.
-        let svc = GoogleDriveCredentialStore.keychainService
-        let legacyClient = !googleDriveClientConfigured && KeychainStore.hasLegacyKeychainItem(account: "oauth-client-config", service: svc)
-        let legacyTokens = !googleDriveSignedIn && KeychainStore.hasLegacyKeychainItem(account: "oauth-tokens", service: svc)
-        googleDriveHasLegacyKeychainItems = legacyClient || legacyTokens
-    }
-
-    @discardableResult
-    public func migrateGoogleDriveFromLegacyKeychain() -> Bool {
-        let svc = GoogleDriveCredentialStore.keychainService
-        let movedClient = KeychainStore.migrateLegacyKeychainItem(account: "oauth-client-config", service: svc, removeAfterMigration: true)
-        let movedTokens = KeychainStore.migrateLegacyKeychainItem(account: "oauth-tokens", service: svc, removeAfterMigration: true)
-        reloadGoogleDriveKeychainState()
-        if movedClient || movedTokens {
-            googleDriveStatusIsError = false
-            googleDriveStatusMessage = "Migrated Google Drive credentials to private local storage (0600) — no more Keychain prompts after updates."
-            if googleDriveSignedIn {
-                Task { await self.refreshGoogleDriveFolders() }
-            }
-            return true
-        } else {
-            googleDriveStatusIsError = true
-            googleDriveStatusMessage = "Migration canceled or no readable Keychain entries found. You can also import your OAuth JSON directly."
-            return false
-        }
-    }
-
-    public func dismissLegacyGoogleDriveKeychainItems() {
-        let svc = GoogleDriveCredentialStore.keychainService
-        KeychainStore.deleteLegacyKeychainItem(account: "oauth-client-config", service: svc)
-        KeychainStore.deleteLegacyKeychainItem(account: "oauth-tokens", service: svc)
-        reloadGoogleDriveKeychainState()
-        googleDriveStatusIsError = false
-        googleDriveStatusMessage = "Removed old macOS Keychain entries."
     }
 
     public func selectGoogleDriveFolder(_ folder: GoogleDriveFolder) {
