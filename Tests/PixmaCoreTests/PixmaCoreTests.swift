@@ -810,4 +810,33 @@ struct ScanImageProcessorTests {
         let decoded = try JSONDecoder().decode(ScanPostColorMode.self, from: legacyJSON)
         #expect(decoded == .documentBW)
     }
+
+    @Test("ScanCanvasZoom clamps scale, steps cleanly, and keeps cursor anchor stationary while clamping pan")
+    func testScanCanvasZoomMath() {
+        #expect(ScanCanvasZoom.clampScale(0.05) == ScanCanvasZoom.minScale)
+        #expect(ScanCanvasZoom.clampScale(20.0) == ScanCanvasZoom.maxScale)
+        #expect(ScanCanvasZoom.zoomIn(from: 1.0) == 1.25)
+        #expect(abs(ScanCanvasZoom.zoomOut(from: 1.25) - 1.0) < 0.0001)
+
+        let fitted = CGRect(x: 100, y: 50, width: 400, height: 500)
+        let viewport = CGSize(width: 600, height: 600)
+
+        // Zooming out / fitting resets pan to zero
+        let fitPan = ScanCanvasZoom.clampPan(CGSize(width: 80, height: -40), fittedSize: fitted.size, scale: 1.0, viewportSize: viewport)
+        #expect(fitPan == .zero)
+
+        // Zooming in around an off-center cursor shifts pan toward that corner
+        let anchor = CGPoint(x: fitted.maxX - 40, y: fitted.minY + 40)
+        let z = ScanCanvasZoom.zoomed(
+            currentScale: 1.0,
+            currentPan: .zero,
+            to: 2.0,
+            around: anchor,
+            fittedRect: fitted,
+            viewportSize: viewport
+        )
+        #expect(z.scale == 2.0)
+        #expect(z.pan.width < 0)  // Shift image left so right-edge anchor stays under cursor
+        #expect(z.pan.height > 0) // Shift image down so top-edge anchor stays under cursor
+    }
 }

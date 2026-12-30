@@ -957,3 +957,67 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
         cropRect = .full
     }
 }
+
+/// Pure geometry helpers for interactive Scan Canvas zooming and panning.
+public enum ScanCanvasZoom {
+    public static let minScale: CGFloat = 0.25
+    public static let maxScale: CGFloat = 6.0
+    public static let stepFactor: CGFloat = 1.25
+
+    public static func clampScale(_ scale: CGFloat) -> CGFloat {
+        max(minScale, min(maxScale, scale))
+    }
+
+    public static func zoomIn(from current: CGFloat) -> CGFloat {
+        clampScale(current * stepFactor)
+    }
+
+    public static func zoomOut(from current: CGFloat) -> CGFloat {
+        clampScale(current / stepFactor)
+    }
+
+    /// Clamps pan offset so the zoomed image stays reachable and re-centers cleanly when it fits within the viewport.
+    public static func clampPan(
+        _ pan: CGSize,
+        fittedSize: CGSize,
+        scale: CGFloat,
+        viewportSize: CGSize
+    ) -> CGSize {
+        let scaledW = fittedSize.width * scale
+        let scaledH = fittedSize.height * scale
+        let maxPanX = max(0, (scaledW - viewportSize.width) / 2 + 24)
+        let maxPanY = max(0, (scaledH - viewportSize.height) / 2 + 24)
+        return CGSize(
+            width: scaledW <= viewportSize.width ? 0 : max(-maxPanX, min(maxPanX, pan.width)),
+            height: scaledH <= viewportSize.height ? 0 : max(-maxPanY, min(maxPanY, pan.height))
+        )
+    }
+
+    /// Computes a new `(scale, pan)` pair that keeps `anchor` (in canvas coordinates) visually stationary while zooming.
+    public static func zoomed(
+        currentScale: CGFloat,
+        currentPan: CGSize,
+        to targetScale: CGFloat,
+        around anchor: CGPoint?,
+        fittedRect: CGRect,
+        viewportSize: CGSize
+    ) -> (scale: CGFloat, pan: CGSize) {
+        let newScale = clampScale(targetScale)
+        guard currentScale > 0 else { return (newScale, .zero) }
+        let ratio = newScale / currentScale
+        let rawPan: CGSize
+        if let anchor {
+            rawPan = CGSize(
+                width: (anchor.x - fittedRect.midX) * (1 - ratio) + currentPan.width * ratio,
+                height: (anchor.y - fittedRect.midY) * (1 - ratio) + currentPan.height * ratio
+            )
+        } else {
+            rawPan = CGSize(
+                width: currentPan.width * ratio,
+                height: currentPan.height * ratio
+            )
+        }
+        let clamped = clampPan(rawPan, fittedSize: fittedRect.size, scale: newScale, viewportSize: viewportSize)
+        return (newScale, clamped)
+    }
+}

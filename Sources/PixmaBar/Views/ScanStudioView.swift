@@ -13,6 +13,11 @@ public struct ScanStudioView: View {
     @State private var exportBanner: String?
     @State private var isCropping: Bool = false
     @State private var isAutoCropping: Bool = false
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var panDragStart: CGSize? = nil
+    @State private var lastCanvasFittedRect: CGRect = .zero
+    @State private var lastCanvasViewportSize: CGSize = .zero
 
     public init(store: PrinterStore) {
         self.store = store
@@ -55,6 +60,7 @@ public struct ScanStudioView: View {
         }
         .onChange(of: store.selectedScannedPageID) { _, _ in
             isCropping = false
+            resetZoom()
         }
     }
 
@@ -125,7 +131,7 @@ public struct ScanStudioView: View {
                 if let page = selectedPage,
                    let cg = ScanImageProcessor.renderProcessedCGImage(
                        for: page,
-                       maxDimension: 1400,
+                       maxDimension: previewMaxDimension,
                        applyCrop: !isCropping
                    ) {
                     GeometryReader { canvasGeo in
@@ -140,18 +146,42 @@ public struct ScanStudioView: View {
                             imageSize: CGSize(width: cg.width, height: cg.height),
                             in: availableRect
                         )
+                        let clampedPan = ScanCanvasZoom.clampPan(
+                            panOffset,
+                            fittedSize: fittedRect.size,
+                            scale: zoomScale,
+                            viewportSize: availableRect.size
+                        )
+                        let scaledW = fittedRect.width * zoomScale
+                        let scaledH = fittedRect.height * zoomScale
+                        let displayRect = CGRect(
+                            x: fittedRect.midX - scaledW / 2 + clampedPan.width,
+                            y: fittedRect.midY - scaledH / 2 + clampedPan.height,
+                            width: scaledW,
+                            height: scaledH
+                        )
 
                         ZStack(alignment: .topLeading) {
                             Image(nsImage: NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
                                 .resizable()
-                                .frame(width: fittedRect.width, height: fittedRect.height)
+                                .frame(width: displayRect.width, height: displayRect.height)
                                 .clipShape(RoundedRectangle(cornerRadius: isCropping ? 2 : 4))
                                 .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
-                                .position(x: fittedRect.midX, y: fittedRect.midY)
+                                .position(x: displayRect.midX, y: displayRect.midY)
+                                .onTapGesture(count: 2) {
+                                    guard !isCropping else { return }
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        if abs(zoomScale - 1.0) < 0.05 {
+                                            applyZoom(to: 2.0, around: nil, fittedRect: fittedRect, viewportSize: availableRect.size)
+                                        } else {
+                                            resetZoom()
+                                        }
+                                    }
+                                }
 
                             if isCropping {
                                 InteractiveCropOverlay(
-                                    imageRect: fittedRect,
+                                    imageRect: displayRect,
                                     cropRect: Binding(
                                         get: { page.cropRect },
                                         set: { newCrop in
@@ -162,6 +192,139 @@ public struct ScanStudioView: View {
                             }
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 2)
+                                .onChanged { value in
+                                    guard !isCropping, zoomScale > 1.01 else { return }
+                                    let start = panDragStart ?? clampedPan
+                                    if panDragStart == nil { panDragStart = start }
+                                    let proposed = CGSize(
+                                        width: start.width + value.translation.width,
+                                        height: start.height + value.translation.height
+                                    )
+                                    panOffset = ScanCanvasZoom.clampPan(
+                                        proposed,
+                                        fittedSize: fittedRect.size,
+                                        scale: zoomScale,
+                                        viewportSize: availableRect.size
+                                    )
+                                }
+                                .onEnded { _ in
+                                    panDragStart = nil
+                                }
+                        )
+                        .background(
+                            ScanCanvasEventMonitor(
+                                isActive: true,
+                                onScrollZoom: { factor, cursorPt in
+                                    applyZoom(
+                                        to: zoomScale * factor,
+                                        around: cursorPt,
+                                        fittedRect: fittedRect,
+                                        viewportSize: availableRect.size
+                                    )
+                                },
+                                onZoomIn: {
+                                    withAnimation(.easeOut(duration: 0.12)) {
+                                        applyZoom(
+                                            to: ScanCanvasZoom.zoomIn(from: zoomScale),
+                                            around: nil,
+                                            fittedRect: fittedRect,
+                                            viewportSize: availableRect.size
+                                        )
+                                    }
+                                },
+                                onZoomOut: {
+                                    withAnimation(.easeOut(duration: 0.12)) {
+                                        applyZoom(
+                                            to: ScanCanvasZoom.zoomOut(from: zoomScale),
+                                            around: nil,
+                                            fittedRect: fittedRect,
+                                            viewportSize: availableRect.size
+                                        )
+                                    }
+                                },
+                                onZoomReset: {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        resetZoom()
+                                    }
+                                }
+                            )
+                        )
+                        .onAppear {
+                            lastCanvasFittedRect = fittedRect
+                            lastCanvasViewportSize = availableRect.size
+                        }
+                        .onChange(of: fittedRect) { _, newRect in
+                            lastCanvasFittedRect = newRect
+                            lastCanvasViewportSize = availableRect.size
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                    // Floating Zoom Controls Pill (Bottom-Right of Canvas)
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            HStack(spacing: 4) {
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.12)) {
+                                        applyZoom(
+                                            to: ScanCanvasZoom.zoomOut(from: zoomScale),
+                                            around: nil,
+                                            fittedRect: lastCanvasFittedRect,
+                                            viewportSize: lastCanvasViewportSize
+                                        )
+                                    }
+                                } label: {
+                                    Image(systemName: "minus.magnifyingglass")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .frame(width: 24, height: 22)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(zoomScale <= ScanCanvasZoom.minScale + 0.001)
+                                .help("Zoom Out (⌘- or Scroll Down)")
+
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        resetZoom()
+                                    }
+                                } label: {
+                                    Text("\(Int((zoomScale * 100).rounded()))%")
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .monospacedDigit()
+                                        .frame(minWidth: 42, minHeight: 22)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Reset Zoom to Fit (⌘0 or Double-Click)")
+
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.12)) {
+                                        applyZoom(
+                                            to: ScanCanvasZoom.zoomIn(from: zoomScale),
+                                            around: nil,
+                                            fittedRect: lastCanvasFittedRect,
+                                            viewportSize: lastCanvasViewportSize
+                                        )
+                                    }
+                                } label: {
+                                    Image(systemName: "plus.magnifyingglass")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .frame(width: 24, height: 22)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(zoomScale >= ScanCanvasZoom.maxScale - 0.001)
+                                .help("Zoom In (⌘+ or Scroll Up)")
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.regularMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75))
+                            .shadow(color: .black.opacity(0.16), radius: 6, y: 2)
+                            .padding(12)
+                        }
                     }
 
                     // Floating crop helper pill while Crop mode is active
@@ -824,6 +987,38 @@ public struct ScanStudioView: View {
 
     // MARK: - Helpers & Panels
 
+    private var previewMaxDimension: CGFloat? {
+        if zoomScale <= 1.25 { return 1400 }
+        if zoomScale <= 2.5 { return 2400 }
+        return nil
+    }
+
+    private func resetZoom() {
+        zoomScale = 1.0
+        panOffset = .zero
+        panDragStart = nil
+    }
+
+    private func applyZoom(
+        to targetScale: CGFloat,
+        around anchor: CGPoint?,
+        fittedRect: CGRect,
+        viewportSize: CGSize
+    ) {
+        let effectiveFitted = fittedRect.width > 1 ? fittedRect : CGRect(x: 0, y: 0, width: 400, height: 500)
+        let effectiveViewport = viewportSize.width > 1 ? viewportSize : effectiveFitted.size
+        let result = ScanCanvasZoom.zoomed(
+            currentScale: zoomScale,
+            currentPan: panOffset,
+            to: targetScale,
+            around: anchor,
+            fittedRect: effectiveFitted,
+            viewportSize: effectiveViewport
+        )
+        zoomScale = result.scale
+        panOffset = result.pan
+    }
+
     private static func intensityLabel(_ level: Int) -> String {
         switch level {
         case 1: return "Darkest"
@@ -1081,5 +1276,144 @@ private struct InteractiveCropOverlay: View {
             .onEnded { _ in
                 dragStartCrop = nil
             }
+    }
+}
+
+// MARK: - Native AppKit Scroll-Wheel, Pinch & Keyboard Shortcut Monitor for Scan Canvas
+
+private struct ScanCanvasEventMonitor: NSViewRepresentable {
+    var isActive: Bool
+    var onScrollZoom: (CGFloat, CGPoint) -> Void
+    var onZoomIn: () -> Void
+    var onZoomOut: () -> Void
+    var onZoomReset: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.attach(to: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    @MainActor
+    final class Coordinator {
+        var parent: ScanCanvasEventMonitor
+        private weak var hostView: NSView?
+        private nonisolated(unsafe) var monitorToken: Any?
+
+        init(parent: ScanCanvasEventMonitor) {
+            self.parent = parent
+        }
+
+        func attach(to view: NSView) {
+            hostView = view
+            guard monitorToken == nil else { return }
+            monitorToken = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify, .keyDown]) { [weak self] event in
+                self?.handle(event) ?? event
+            }
+        }
+
+        func detach() {
+            if let token = monitorToken {
+                NSEvent.removeMonitor(token)
+                monitorToken = nil
+            }
+            hostView = nil
+        }
+
+        deinit {
+            if let token = monitorToken {
+                NSEvent.removeMonitor(token)
+            }
+        }
+
+        private func handle(_ event: NSEvent) -> NSEvent? {
+            guard parent.isActive,
+                  let view = hostView,
+                  let window = view.window,
+                  !view.isHiddenOrHasHiddenAncestor,
+                  window.isVisible,
+                  window.attachedSheet == nil else {
+                return event
+            }
+
+            switch event.type {
+            case .scrollWheel:
+                guard event.window === window else { return event }
+                let localPt = view.convert(event.locationInWindow, from: nil)
+                guard view.bounds.contains(localPt) else { return event }
+                // Ignore trackpad coast/momentum tail to prevent zoom overshoot
+                if !event.momentumPhase.isEmpty { return nil }
+                let rawDelta = event.scrollingDeltaY
+                guard abs(rawDelta) > 0.001 else { return event }
+                let physicalDelta = event.isDirectionInvertedFromDevice ? -rawDelta : rawDelta
+                let factor: CGFloat
+                if event.hasPreciseScrollingDeltas {
+                    factor = CGFloat(exp(max(-0.45, min(0.45, physicalDelta * 0.008))))
+                } else {
+                    let steps = max(-6.0, min(6.0, physicalDelta))
+                    factor = CGFloat(pow(1.12, steps))
+                }
+                let swiftUIPoint = CGPoint(
+                    x: localPt.x,
+                    y: view.isFlipped ? localPt.y : (view.bounds.height - localPt.y)
+                )
+                parent.onScrollZoom(factor, swiftUIPoint)
+                return nil
+
+            case .magnify:
+                guard event.window === window else { return event }
+                let localPt = view.convert(event.locationInWindow, from: nil)
+                guard view.bounds.contains(localPt) else { return event }
+                let factor = max(0.5, 1.0 + event.magnification)
+                let swiftUIPoint = CGPoint(
+                    x: localPt.x,
+                    y: view.isFlipped ? localPt.y : (view.bounds.height - localPt.y)
+                )
+                parent.onScrollZoom(factor, swiftUIPoint)
+                return nil
+
+            case .keyDown:
+                guard window.isKeyWindow else { return event }
+                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                let chars = event.charactersIgnoringModifiers ?? ""
+                let isEditingText = (window.firstResponder is NSText)
+
+                let isCommandOnly = mods.contains(.command) && !mods.contains(.control) && !mods.contains(.option)
+                let isBareKey = mods.subtracting([.shift, .numericPad]).isEmpty && !isEditingText
+
+                if isCommandOnly || isBareKey {
+                    switch chars {
+                    case "+", "=":
+                        parent.onZoomIn()
+                        return nil
+                    case "-", "_":
+                        parent.onZoomOut()
+                        return nil
+                    case "0":
+                        parent.onZoomReset()
+                        return nil
+                    default:
+                        break
+                    }
+                }
+                return event
+
+            default:
+                return event
+            }
+        }
     }
 }
