@@ -348,6 +348,7 @@ public final class PrinterStore {
     public var googleDriveClientIDPreview: String?
     public var googleDriveSignedIn: Bool = false
     public var googleDriveHasFullDriveScope: Bool = false
+    public var googleDriveHasLegacyKeychainItems: Bool = false
     public var googleDriveAccountEmail: String?
     public var googleDriveFolders: [GoogleDriveFolder] = [.myDriveRoot]
     public var selectedGoogleDriveFolderID: String {
@@ -1498,7 +1499,7 @@ public final class PrinterStore {
             try await rui.setAdminPassword(printer: printer, newPassword: newPassword, scope: scope, currentPassword: ruiPassword)
             ruiPassword = newPassword
             _ = KeychainStore.savePassword(newPassword, account: ruiKeychainAccount(for: printer))
-            ruiStatusBanner = "Updated ADMIN password and synced macOS Keychain."
+            ruiStatusBanner = "Updated ADMIN password and saved securely."
             await refreshRemoteUI()
         } catch {
             ruiStatusBanner = "Password update failed: \(error.localizedDescription)"
@@ -2850,6 +2851,41 @@ public final class PrinterStore {
             googleDriveHasFullDriveScope = false
             googleDriveAccountEmail = nil
         }
+
+        // Metadata-only check (never prompts for Keychain password) so existing users can opt-in to 1-time migration.
+        let svc = GoogleDriveCredentialStore.keychainService
+        let legacyClient = !googleDriveClientConfigured && KeychainStore.hasLegacyKeychainItem(account: "oauth-client-config", service: svc)
+        let legacyTokens = !googleDriveSignedIn && KeychainStore.hasLegacyKeychainItem(account: "oauth-tokens", service: svc)
+        googleDriveHasLegacyKeychainItems = legacyClient || legacyTokens
+    }
+
+    @discardableResult
+    public func migrateGoogleDriveFromLegacyKeychain() -> Bool {
+        let svc = GoogleDriveCredentialStore.keychainService
+        let movedClient = KeychainStore.migrateLegacyKeychainItem(account: "oauth-client-config", service: svc, removeAfterMigration: true)
+        let movedTokens = KeychainStore.migrateLegacyKeychainItem(account: "oauth-tokens", service: svc, removeAfterMigration: true)
+        reloadGoogleDriveKeychainState()
+        if movedClient || movedTokens {
+            googleDriveStatusIsError = false
+            googleDriveStatusMessage = "Migrated Google Drive credentials to private local storage (0600) — no more Keychain prompts after updates."
+            if googleDriveSignedIn {
+                Task { await self.refreshGoogleDriveFolders() }
+            }
+            return true
+        } else {
+            googleDriveStatusIsError = true
+            googleDriveStatusMessage = "Migration canceled or no readable Keychain entries found. You can also import your OAuth JSON directly."
+            return false
+        }
+    }
+
+    public func dismissLegacyGoogleDriveKeychainItems() {
+        let svc = GoogleDriveCredentialStore.keychainService
+        KeychainStore.deleteLegacyKeychainItem(account: "oauth-client-config", service: svc)
+        KeychainStore.deleteLegacyKeychainItem(account: "oauth-tokens", service: svc)
+        reloadGoogleDriveKeychainState()
+        googleDriveStatusIsError = false
+        googleDriveStatusMessage = "Removed old macOS Keychain entries."
     }
 
     public func selectGoogleDriveFolder(_ folder: GoogleDriveFolder) {
@@ -2867,7 +2903,7 @@ public final class PrinterStore {
             let config = try GoogleDriveOAuthClientConfig.parseClientSecretJSON(data)
             guard GoogleDriveCredentialStore.saveClientConfig(config) else {
                 googleDriveStatusIsError = true
-                googleDriveStatusMessage = "Could not store Google OAuth credentials in macOS Keychain."
+                googleDriveStatusMessage = "Could not save Google OAuth credentials to local storage."
                 return false
             }
             reloadGoogleDriveKeychainState()
@@ -2891,12 +2927,12 @@ public final class PrinterStore {
         }
         guard GoogleDriveCredentialStore.saveClientConfig(cfg) else {
             googleDriveStatusIsError = true
-            googleDriveStatusMessage = "Could not store Google OAuth credentials in macOS Keychain."
+            googleDriveStatusMessage = "Could not save Google OAuth credentials to local storage."
             return false
         }
         reloadGoogleDriveKeychainState()
         googleDriveStatusIsError = false
-        googleDriveStatusMessage = "Saved Google OAuth credentials in macOS Keychain."
+        googleDriveStatusMessage = "Saved Google OAuth credentials to private local storage (0600)."
         return true
     }
 
@@ -2907,7 +2943,7 @@ public final class PrinterStore {
         selectedGoogleDriveFolderID = GoogleDriveFolder.myDriveRoot.id
         reloadGoogleDriveKeychainState()
         googleDriveStatusIsError = false
-        googleDriveStatusMessage = "Removed Google Drive OAuth credentials from Keychain."
+        googleDriveStatusMessage = "Removed Google Drive OAuth credentials."
     }
 
     public func connectGoogleDrive() async {

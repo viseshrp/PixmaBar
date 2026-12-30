@@ -1671,6 +1671,44 @@ struct GoogleDriveClientTests {
         #expect(state.lock.withLock { state.uploadedParentID } == "f_receipts")
         #expect(state.lock.withLock { state.uploadedBytes } == pdfBytes)
     }
+
+    @Test("KeychainStore.LocalVault enforces 0700/0600 POSIX permissions and round-trips multi-service secrets without macOS Keychain prompts")
+    func testLocalCredentialVaultPermissionsAndRoundTrip() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pixmabar_vault_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let vaultFile = tmpDir.appendingPathComponent("credentials.json")
+        let vault = KeychainStore.LocalVault(fileURL: vaultFile)
+
+        // Initially empty
+        #expect(vault.loadData(account: "oauth-tokens", service: "com.pixmabar.google-drive") == nil)
+
+        // Save secrets across two distinct services/accounts
+        let tokenBytes = Data("{\"access_token\":\"abc\",\"refresh_token\":\"xyz\"}".utf8)
+        #expect(vault.saveData(tokenBytes, account: "oauth-tokens", service: "com.pixmabar.google-drive") == true)
+        #expect(vault.savePassword("canon-secret", account: "192.168.68.73", service: KeychainStore.defaultService) == true)
+
+        // Verify strict owner-only permissions (0700 dir, 0600 file)
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: tmpDir.path)
+        let dirPerms = (dirAttrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(dirPerms == 0o700)
+
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: vaultFile.path)
+        let filePerms = (fileAttrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(filePerms == 0o600)
+
+        // Reload via fresh instance (simulating app relaunch after rebuild with new cdhash)
+        let reloaded = KeychainStore.LocalVault(fileURL: vaultFile)
+        #expect(reloaded.loadData(account: "oauth-tokens", service: "com.pixmabar.google-drive") == tokenBytes)
+        #expect(reloaded.loadPassword(account: "192.168.68.73", service: KeychainStore.defaultService) == "canon-secret")
+        #expect(reloaded.loadData(account: "oauth-tokens", service: KeychainStore.defaultService) == nil)
+
+        // Delete one entry without disturbing the other
+        reloaded.deleteData(account: "oauth-tokens", service: "com.pixmabar.google-drive")
+        #expect(reloaded.loadData(account: "oauth-tokens", service: "com.pixmabar.google-drive") == nil)
+        #expect(reloaded.loadPassword(account: "192.168.68.73", service: KeychainStore.defaultService) == "canon-secret")
+    }
 }
 
 @Suite("Timed Series Scan")

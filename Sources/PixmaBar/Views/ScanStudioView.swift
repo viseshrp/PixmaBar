@@ -3592,6 +3592,34 @@ private struct GoogleDriveUploadSheet: View {
 
     private var setupSection: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if store.googleDriveHasLegacyKeychainItems {
+                GlassCard(padding: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("ONE-TIME KEYCHAIN MIGRATION", systemImage: "key.fill")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .tracking(0.6)
+                            .foregroundStyle(PixmaTheme.warnAmber)
+                        Text("PixmaBar now saves OAuth credentials in a private local 0600 file so updates never trigger macOS Keychain prompts again. Migrate your existing Keychain credentials once below:")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 8) {
+                            Button("Migrate Existing Credentials Once") {
+                                _ = store.migrateGoogleDriveFromLegacyKeychain()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+
+                            Button("Clear Old Keychain Items") {
+                                store.dismissLegacyGoogleDriveKeychainItems()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+
             GlassCard(padding: 12) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -3650,7 +3678,7 @@ private struct GoogleDriveUploadSheet: View {
                                 .textFieldStyle(.roundedBorder)
                             SecureField("Client Secret", text: $manualClientSecret)
                                 .textFieldStyle(.roundedBorder)
-                            Button("Save to Keychain") {
+                            Button("Save Credentials") {
                                 if store.saveGoogleDriveClientCredentials(clientID: manualClientID, clientSecret: manualClientSecret) {
                                     manualClientSecret = ""
                                     showManualClientFields = false
@@ -3671,7 +3699,7 @@ private struct GoogleDriveUploadSheet: View {
                         .font(.system(size: 10.5, weight: .bold))
                         .tracking(0.6)
                         .foregroundStyle(.secondary)
-                    Text("Opens your browser to authorize PixmaBar and saves your refresh token securely in macOS Keychain.")
+                    Text("Opens your browser to authorize PixmaBar and saves your refresh token in private local storage (0600) — no Keychain prompts on updates.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
