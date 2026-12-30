@@ -889,4 +889,175 @@ struct ScanImageProcessorTests {
         #expect(PDFDocument(url: tmpDir.appendingPathComponent("parts-1.pdf"))?.pageCount == 1)
         #expect(PDFDocument(url: tmpDir.appendingPathComponent("parts-2.pdf"))?.pageCount == 1)
     }
+
+    @Test("Zoom framing converts zoomed-in views to lossless crops and zoomed-out views to white-margin page scale")
+    func testZoomFramingAndWhiteMarginScale() throws {
+        let fitted = CGRect(x: 0, y: 0, width: 400, height: 600)
+        let available = fitted
+        let bounds = fitted
+
+        // 1. Zoomed in 200% centered -> center 50% crop
+        let zoomedIn = ScanCanvasZoom.appliedFraming(
+            cropRect: .full,
+            contentScale: 1.0,
+            zoomScale: 2.0,
+            panOffset: .zero,
+            fittedRect: fitted,
+            availableRect: available,
+            canvasBounds: bounds
+        )
+        #expect(abs(zoomedIn.contentScale - 1.0) < 0.001)
+        #expect(abs(zoomedIn.cropRect.x - 0.25) < 0.005)
+        #expect(abs(zoomedIn.cropRect.y - 0.25) < 0.005)
+        #expect(abs(zoomedIn.cropRect.width - 0.5) < 0.005)
+        #expect(abs(zoomedIn.cropRect.height - 0.5) < 0.005)
+
+        // 2. Zoomed in 200% panned right/down (positive pan shifts image right/down -> reveals top-left)
+        let pannedTopLeft = ScanCanvasZoom.appliedFraming(
+            cropRect: .full,
+            contentScale: 1.0,
+            zoomScale: 2.0,
+            panOffset: CGSize(width: 200, height: 300),
+            fittedRect: fitted,
+            availableRect: available,
+            canvasBounds: bounds
+        )
+        #expect(pannedTopLeft.cropRect.x < 0.05)
+        #expect(pannedTopLeft.cropRect.y < 0.05)
+
+        // 3. Zoomed out 50% -> keeps cropRect intact and shrinks contentScale to 0.5
+        let zoomedOut = ScanCanvasZoom.appliedFraming(
+            cropRect: .full,
+            contentScale: 1.0,
+            zoomScale: 0.5,
+            panOffset: .zero,
+            fittedRect: fitted,
+            availableRect: available,
+            canvasBounds: bounds
+        )
+        #expect(zoomedOut.cropRect.isFullImage)
+        #expect(abs(zoomedOut.contentScale - 0.5) < 0.001)
+
+        // 4. Zooming back in 150% on a 50%-scaled page trims white margins -> contentScale ~0.75
+        let trimMargins = ScanCanvasZoom.appliedFraming(
+            cropRect: .full,
+            contentScale: 0.5,
+            zoomScale: 1.5,
+            panOffset: .zero,
+            fittedRect: fitted,
+            availableRect: available,
+            canvasBounds: bounds
+        )
+        #expect(trimMargins.cropRect.isFullImage)
+        #expect(abs(trimMargins.contentScale - 0.75) < 0.01)
+
+        // 5. Zooming in 400% on a 50%-scaled page crops into the center 50% of the inner scan
+        let cropThroughMargin = ScanCanvasZoom.appliedFraming(
+            cropRect: .full,
+            contentScale: 0.5,
+            zoomScale: 4.0,
+            panOffset: .zero,
+            fittedRect: fitted,
+            availableRect: available,
+            canvasBounds: bounds
+        )
+        #expect(abs(cropThroughMargin.contentScale - 1.0) < 0.001)
+        #expect(abs(cropThroughMargin.cropRect.width - 0.5) < 0.01)
+        #expect(abs(cropThroughMargin.cropRect.height - 0.5) < 0.01)
+
+        // 6. Rendered page with contentScale = 0.5 preserves full canvas dimensions with pure-white outer corner
+        let jpeg = try Self.makeSyntheticDocumentJPEG(width: 200, height: 300)
+        var page = ScannedPage(
+            pageNumber: 1,
+            rawJPEGData: jpeg,
+            dpi: 300,
+            postColorMode: .documentBW,
+            filterIntensity: 1,
+            contentScale: 0.5
+        )
+        let scaledCG = ScanImageProcessor.renderProcessedCGImage(for: page)
+        #expect(scaledCG?.width == 200)
+        #expect(scaledCG?.height == 300)
+        if let cg = scaledCG {
+            var pixel = [UInt8](repeating: 0, count: 4)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            if let ctx = CGContext(
+                data: &pixel,
+                width: 1,
+                height: 1,
+                bitsPerComponent: 8,
+                bytesPerRow: 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 200, height: 300))
+                #expect(pixel[0] >= 250 && pixel[1] >= 250 && pixel[2] >= 250)
+            }
+        }
+
+        // 7. Reset clears contentScale back to 1.0
+        page.resetEnhancements()
+        #expect(page.contentScale == 1.0)
+        #expect(page.cropRect.isFullImage)
+    }
+
+    @Test("Output Size scale resizes exported PNG/stitched images and reduces PDF size while preserving layout")
+    func testOutputSizeScaleExport() throws {
+        let jpeg1 = try Self.makeSyntheticDocumentJPEG(width: 120, height: 160)
+        let jpeg2 = try Self.makeSyntheticDocumentJPEG(width: 160, height: 200)
+        let page1 = ScannedPage(pageNumber: 1, rawJPEGData: jpeg1, dpi: 300, postColorMode: .documentColor, filterIntensity: 3)
+        let page2 = ScannedPage(pageNumber: 2, rawJPEGData: jpeg2, dpi: 300, postColorMode: .documentColor, filterIntensity: 3)
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pixmabar_scale_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 1. Single PNG at 50% and 200%
+        let halfPNG = tmpDir.appendingPathComponent("half.png")
+        try ScanImageProcessor.exportPages([page1], format: .png, outputScale: ScanExportScale.percent50.factor, to: halfPNG)
+        let halfImg = CGImageSourceCreateWithURL(halfPNG as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+        #expect(halfImg?.width == 60)
+        #expect(halfImg?.height == 80)
+
+        let doublePNG = tmpDir.appendingPathComponent("double.png")
+        try ScanImageProcessor.exportPages([page1], format: .png, outputScale: ScanExportScale.percent200.factor, to: doublePNG)
+        let doubleImg = CGImageSourceCreateWithURL(doublePNG as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+        #expect(doubleImg?.width == 240)
+        #expect(doubleImg?.height == 320)
+
+        // 2. Stitched 2-page PNG at 50% + header-only dimension estimate match
+        let stitchedHalf = tmpDir.appendingPathComponent("stitched_half.png")
+        try ScanImageProcessor.exportPages([page1, page2], format: .png, stitchAsSingleDocument: true, outputScale: 0.5, to: stitchedHalf)
+        let stitchedImg = CGImageSourceCreateWithURL(stitchedHalf as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+        #expect(stitchedImg?.width == 80)
+        #expect(stitchedImg?.height == 180)
+
+        let est = ScanImageProcessor.estimatedOutputPixels(
+            for: [page1, page2],
+            format: .png,
+            stitchAsSingleDocument: true,
+            outputScale: 0.5
+        )
+        #expect(est?.width == 80)
+        #expect(est?.height == 180)
+
+        // 3. PDF at 50% keeps the same physical page point dimensions while shrinking file size
+        let fullPDF = tmpDir.appendingPathComponent("full.pdf")
+        let halfPDF = tmpDir.appendingPathComponent("half.pdf")
+        try ScanImageProcessor.exportPages([page1], format: .pdf, outputScale: 1.0, to: fullPDF)
+        try ScanImageProcessor.exportPages([page1], format: .pdf, outputScale: 0.5, to: halfPDF)
+
+        let fullDoc = PDFDocument(url: fullPDF)
+        let halfDoc = PDFDocument(url: halfPDF)
+        #expect(fullDoc?.pageCount == 1)
+        #expect(halfDoc?.pageCount == 1)
+        if let fBounds = fullDoc?.page(at: 0)?.bounds(for: .mediaBox),
+           let hBounds = halfDoc?.page(at: 0)?.bounds(for: .mediaBox) {
+            #expect(abs(fBounds.width - hBounds.width) < 1.0)
+            #expect(abs(fBounds.height - hBounds.height) < 1.0)
+        }
+        let fullSize = (try? Data(contentsOf: fullPDF).count) ?? 0
+        let halfSize = (try? Data(contentsOf: halfPDF).count) ?? 0
+        #expect(halfSize > 0 && halfSize < fullSize)
+    }
 }

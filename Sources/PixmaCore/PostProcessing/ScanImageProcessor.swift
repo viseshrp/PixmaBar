@@ -24,6 +24,21 @@ public enum ScanExportFormat: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum ScanExportScale: Int, CaseIterable, Identifiable, Sendable, Codable {
+    case percent25 = 25
+    case percent50 = 50
+    case percent75 = 75
+    case percent100 = 100
+    case percent150 = 150
+    case percent200 = 200
+
+    public var id: Int { rawValue }
+    public var factor: Double { Double(rawValue) / 100.0 }
+    public var displayName: String {
+        self == .percent100 ? "100% (Original)" : "\(rawValue)%"
+    }
+}
+
 /// CoreImage + Vision + PDFKit post-processing pipeline for WSD-scanned EXIF/JPEG pages.
 /// Since Canon MX490 WSD Scan hardware outputs fixed RGB24 EXIF/JPEG, this processor performs:
 /// - Genius Scan-style local adaptive illumination normalization (shadow removal + pure-white paper)
@@ -125,6 +140,11 @@ public enum ScanImageProcessor {
                 f.setValue(page.sharpness, forKey: kCIInputSharpnessKey)
                 if let out = f.outputImage { ciImage = out }
             }
+        }
+
+        // 8. Visual page scale (< 1.0 shrinks the scan centered inside pure-white page margins)
+        if applyCrop && page.contentScale < 0.999 {
+            ciImage = applyWhiteMarginScale(ciImage, contentScale: page.contentScale)
         }
 
         let finalExtent = ciImage.extent.integral
@@ -388,6 +408,28 @@ public enum ScanImageProcessor {
         return normalizeOrigin(img.cropped(to: rect))
     }
 
+    private static func applyWhiteMarginScale(_ img: CIImage, contentScale: Double) -> CIImage {
+        let ext = img.extent.integral
+        guard ext.width >= 2, ext.height >= 2 else { return img }
+        let scale = max(0.25, min(1.0, contentScale))
+        guard scale < 0.999 else { return img }
+
+        var scaled = img
+        if let f = CIFilter(name: "CILanczosScaleTransform") {
+            f.setValue(img, forKey: kCIInputImageKey)
+            f.setValue(scale, forKey: kCIInputScaleKey)
+            f.setValue(1.0, forKey: kCIInputAspectRatioKey)
+            if let out = f.outputImage {
+                scaled = normalizeOrigin(out)
+            }
+        }
+        let dx = ((ext.width - scaled.extent.width) / 2.0).rounded()
+        let dy = ((ext.height - scaled.extent.height) / 2.0).rounded()
+        let positioned = scaled.transformed(by: CGAffineTransform(translationX: ext.minX + dx, y: ext.minY + dy))
+        let whiteBg = CIImage(color: .white).cropped(to: ext)
+        return positioned.composited(over: whiteBg).cropped(to: ext)
+    }
+
     // MARK: - CoreImage Filter Primitives
 
     private static func toMonochrome(_ img: CIImage) -> CIImage {
@@ -451,23 +493,95 @@ public enum ScanImageProcessor {
     private static func makeCacheKey(page: ScannedPage, maxDimension: CGFloat?, applyCrop: Bool) -> NSString {
         let dim = maxDimension.map { Int($0.rounded()) } ?? 0
         let c = page.cropRect
-        let str = "\(page.id.uuidString)|\(page.rawJPEGData.count)|r\(page.rotationDegrees)|st\(String(format: "%.2f", page.straightenDegrees))|m\(page.postColorMode.rawValue)|i\(page.filterIntensity)|b\(String(format: "%.3f", page.brightness))|ct\(String(format: "%.3f", page.contrast))|sh\(String(format: "%.2f", page.sharpness))|cr\(applyCrop ? 1 : 0):\(String(format: "%.4f,%.4f,%.4f,%.4f", c.x, c.y, c.width, c.height))|d\(dim)"
+        let str = "\(page.id.uuidString)|\(page.rawJPEGData.count)|r\(page.rotationDegrees)|st\(String(format: "%.2f", page.straightenDegrees))|m\(page.postColorMode.rawValue)|i\(page.filterIntensity)|b\(String(format: "%.3f", page.brightness))|ct\(String(format: "%.3f", page.contrast))|sh\(String(format: "%.2f", page.sharpness))|ps\(String(format: "%.3f", page.contentScale))|cr\(applyCrop ? 1 : 0):\(String(format: "%.4f,%.4f,%.4f,%.4f", c.x, c.y, c.width, c.height))|d\(dim)"
         return str as NSString
     }
 
-    // MARK: - Multi-Page Stitching & Export
+    // MARK: - Output Pixel Scaling, Multi-Page Stitching & Export
+
+    /// Resizes a rendered `CGImage` by `scale` (`0.1 ... 4.0`) with high-quality interpolation,
+    /// preserving exact layout & framing while changing output pixel dimensions.
+    public static func resizeCGImage(_ image: CGImage, scale: Double) -> CGImage? {
+        let clamped = max(0.1, min(4.0, scale))
+        if abs(clamped - 1.0) < 0.001 { return image }
+        let targetW = max(1, Int((Double(image.width) * clamped).rounded()))
+        let targetH = max(1, Int((Double(image.height) * clamped).rounded()))
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: targetW,
+            height: targetH,
+            bitsPerComponent: 8,
+            bytesPerRow: targetW * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        ctx.interpolationQuality = .high
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        return ctx.makeImage()
+    }
+
+    /// Fast header-only estimate of the exported pixel dimensions for UI previews without decoding full bitmaps.
+    public static func estimatedOutputPixels(
+        for pages: [ScannedPage],
+        format: ScanExportFormat,
+        stitchAsSingleDocument: Bool,
+        outputScale: Double = 1.0
+    ) -> (width: Int, height: Int)? {
+        guard !pages.isEmpty else { return nil }
+        let clampedScale = max(0.1, min(4.0, outputScale))
+
+        func pagePixels(_ page: ScannedPage) -> (width: Int, height: Int)? {
+            guard let src = CGImageSourceCreateWithData(page.rawJPEGData as CFData, nil),
+                  let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                  let rawW = props[kCGImagePropertyPixelWidth] as? Int,
+                  let rawH = props[kCGImagePropertyPixelHeight] as? Int,
+                  rawW > 0, rawH > 0 else {
+                return nil
+            }
+            let rot = ((page.rotationDegrees % 360) + 360) % 360
+            let orientedW = (rot == 90 || rot == 270) ? rawH : rawW
+            let orientedH = (rot == 90 || rot == 270) ? rawW : rawH
+            let croppedW = page.cropRect.isFullImage ? Double(orientedW) : Double(orientedW) * page.cropRect.width
+            let croppedH = page.cropRect.isFullImage ? Double(orientedH) : Double(orientedH) * page.cropRect.height
+            return (
+                max(1, Int((croppedW * clampedScale).rounded())),
+                max(1, Int((croppedH * clampedScale).rounded()))
+            )
+        }
+
+        if pages.count > 1 && stitchAsSingleDocument && format != .pdf {
+            let dims = pages.compactMap(pagePixels)
+            guard !dims.isEmpty else { return nil }
+            let maxW = dims.map(\.width).max() ?? 0
+            let totalH = dims.reduce(0) { $0 + $1.height }
+            return (maxW, totalH)
+        }
+        return pagePixels(pages[0])
+    }
 
     /// Vertically stitches multiple processed pages into one continuous high-resolution `CGImage`
     /// on a crisp white canvas (centering narrower pages without distorting aspect ratios).
     public static func stitchPagesVertically(
         _ pages: [ScannedPage],
-        spacingPx: Int = 0
+        spacingPx: Int = 0,
+        outputScale: Double = 1.0
     ) -> CGImage? {
-        let rendered = pages.compactMap { renderProcessedCGImage(for: $0) }
+        let clampedScale = max(0.1, min(4.0, outputScale))
+        let rendered: [CGImage] = pages.compactMap { page in
+            guard let cg = renderProcessedCGImage(for: page) else { return nil }
+            return resizeCGImage(cg, scale: clampedScale) ?? cg
+        }
         guard !rendered.isEmpty else { return nil }
         if rendered.count == 1 { return rendered[0] }
 
-        let gap = max(0, spacingPx)
+        let gap = max(0, Int((Double(max(0, spacingPx)) * clampedScale).rounded()))
         let maxWidth = rendered.map(\.width).max() ?? 0
         let totalHeight = rendered.reduce(0) { $0 + $1.height } + gap * (rendered.count - 1)
         guard maxWidth > 0, totalHeight > 0 else { return nil }
@@ -503,20 +617,22 @@ public enum ScanImageProcessor {
         _ pages: [ScannedPage],
         format: ScanExportFormat,
         stitchAsSingleDocument: Bool = true,
+        outputScale: Double = 1.0,
         to destinationURL: URL
     ) throws {
         guard !pages.isEmpty else { return }
+        let clampedScale = max(0.1, min(4.0, outputScale))
 
         switch format {
         case .pdf:
             if stitchAsSingleDocument || pages.count == 1 {
-                try writePDF(pages: pages, to: destinationURL)
+                try writePDF(pages: pages, outputScale: clampedScale, to: destinationURL)
             } else {
                 let base = destinationURL.deletingPathExtension().lastPathComponent
                 let dir = destinationURL.deletingLastPathComponent()
                 for (i, page) in pages.enumerated() {
                     let target = dir.appendingPathComponent("\(base)-\(i + 1).pdf")
-                    try writePDF(pages: [page], to: target)
+                    try writePDF(pages: [page], outputScale: clampedScale, to: target)
                 }
             }
 
@@ -528,34 +644,41 @@ public enum ScanImageProcessor {
             case .pdf: .pdf
             }
             if pages.count == 1 {
-                guard let cg = renderProcessedCGImage(for: pages[0]) else { return }
-                try writeSingleImage(cg, dpi: pages[0].dpi, type: utType, to: destinationURL)
+                guard let raw = renderProcessedCGImage(for: pages[0]),
+                      let cg = resizeCGImage(raw, scale: clampedScale) else { return }
+                let effectiveDPI = max(72, Int((Double(pages[0].dpi) * clampedScale).rounded()))
+                try writeSingleImage(cg, dpi: effectiveDPI, type: utType, to: destinationURL)
             } else if stitchAsSingleDocument {
-                guard let stitched = stitchPagesVertically(pages) else {
+                guard let stitched = stitchPagesVertically(pages, outputScale: clampedScale) else {
                     throw RasterizerError.failedToLoadDocument("Could not stitch \(pages.count) pages into a single image")
                 }
-                let dpi = pages.map(\.dpi).max() ?? 300
-                try writeSingleImage(stitched, dpi: dpi, type: utType, to: destinationURL)
+                let baseDPI = pages.map(\.dpi).max() ?? 300
+                let effectiveDPI = max(72, Int((Double(baseDPI) * clampedScale).rounded()))
+                try writeSingleImage(stitched, dpi: effectiveDPI, type: utType, to: destinationURL)
             } else {
                 // Separate image files: write numbered siblings next to chosen base path
                 let base = destinationURL.deletingPathExtension().lastPathComponent
                 let dir = destinationURL.deletingLastPathComponent()
                 let ext = format.fileExtension
                 for (i, page) in pages.enumerated() {
-                    guard let cg = renderProcessedCGImage(for: page) else { continue }
+                    guard let raw = renderProcessedCGImage(for: page),
+                          let cg = resizeCGImage(raw, scale: clampedScale) else { continue }
                     let target = dir.appendingPathComponent("\(base)-\(i + 1).\(ext)")
-                    try writeSingleImage(cg, dpi: page.dpi, type: utType, to: target)
+                    let effectiveDPI = max(72, Int((Double(page.dpi) * clampedScale).rounded()))
+                    try writeSingleImage(cg, dpi: effectiveDPI, type: utType, to: target)
                 }
             }
         }
     }
 
-    private static func writePDF(pages: [ScannedPage], to destinationURL: URL) throws {
+    private static func writePDF(pages: [ScannedPage], outputScale: Double, to destinationURL: URL) throws {
         let pdfDoc = PDFDocument()
         for (idx, page) in pages.enumerated() {
-            guard let cg = renderProcessedCGImage(for: page) else { continue }
-            let widthPt = CGFloat(cg.width) / CGFloat(max(72, page.dpi)) * 72.0
-            let heightPt = CGFloat(cg.height) / CGFloat(max(72, page.dpi)) * 72.0
+            guard let raw = renderProcessedCGImage(for: page),
+                  let cg = resizeCGImage(raw, scale: outputScale) else { continue }
+            // Keep physical page size consistent with the scanned paper size while scaling embedded bitmap resolution
+            let widthPt = CGFloat(raw.width) / CGFloat(max(72, page.dpi)) * 72.0
+            let heightPt = CGFloat(raw.height) / CGFloat(max(72, page.dpi)) * 72.0
             let nsImg = NSImage(cgImage: cg, size: NSSize(width: widthPt, height: heightPt))
             if let pdfPage = PDFPage(image: nsImg) {
                 pdfDoc.insert(pdfPage, at: idx)

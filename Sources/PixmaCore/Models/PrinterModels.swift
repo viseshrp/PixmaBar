@@ -914,6 +914,7 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
     public var contrast: Double          // 0.6 ... 1.8
     public var sharpness: Double         // 0.0 ... 1.5
     public var cropRect: ScanCropRect
+    public var contentScale: Double      // 0.25 ... 1.0 (1.0 = full page, <1.0 = centered on white page with margins)
     public var acquiredAt: Date
 
     public init(
@@ -929,6 +930,7 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
         contrast: Double = 1.0,
         sharpness: Double = 0.0,
         cropRect: ScanCropRect = .full,
+        contentScale: Double = 1.0,
         acquiredAt: Date = Date()
     ) {
         self.id = id
@@ -943,6 +945,7 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
         self.contrast = contrast
         self.sharpness = sharpness
         self.cropRect = cropRect.clamped()
+        self.contentScale = max(0.25, min(1.0, contentScale))
         self.acquiredAt = acquiredAt
     }
 
@@ -955,6 +958,7 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
         contrast = 1.0
         sharpness = 0.0
         cropRect = .full
+        contentScale = 1.0
     }
 }
 
@@ -1019,5 +1023,103 @@ public enum ScanCanvasZoom {
         }
         let clamped = clampPan(rawPan, fittedSize: fittedRect.size, scale: newScale, viewportSize: viewportSize)
         return (newScale, clamped)
+    }
+
+    /// Converts the active canvas zoom & pan state into updated page framing (`cropRect` and `contentScale`):
+    /// - Zoomed in (`zoomScale > 1.0`): crops to the exact region visible inside the canvas, losslessly composed with `cropRect`.
+    /// - Zoomed out (`zoomScale < 1.0`): shrinks the scan inside a white page (`contentScale`) with margins around it.
+    public static func appliedFraming(
+        cropRect: ScanCropRect,
+        contentScale: Double,
+        zoomScale: CGFloat,
+        panOffset: CGSize,
+        fittedRect: CGRect,
+        availableRect: CGRect,
+        canvasBounds: CGRect
+    ) -> (cropRect: ScanCropRect, contentScale: Double) {
+        let clampedContentScale = max(0.25, min(1.0, contentScale))
+        guard abs(zoomScale - 1.0) > 0.005 else {
+            return (cropRect, clampedContentScale)
+        }
+
+        // Zoomed out (< 100%): shrink the scan on its white page canvas (adding clean white margins)
+        if zoomScale < 1.0 {
+            let newScale = max(0.25, min(1.0, clampedContentScale * Double(zoomScale)))
+            return (cropRect, newScale)
+        }
+
+        // Zoomed in (> 100%): compute the exact visible sub-rectangle inside the displayed page
+        let clampedPan = clampPan(
+            panOffset,
+            fittedSize: fittedRect.size,
+            scale: zoomScale,
+            viewportSize: availableRect.size
+        )
+        let scaledW = fittedRect.width * zoomScale
+        let scaledH = fittedRect.height * zoomScale
+        let displayRect = CGRect(
+            x: fittedRect.midX - scaledW / 2 + clampedPan.width,
+            y: fittedRect.midY - scaledH / 2 + clampedPan.height,
+            width: scaledW,
+            height: scaledH
+        )
+
+        var visible = displayRect.intersection(canvasBounds)
+        // If a very slight zoom still sits inside the canvas outer padding, fall back to availableRect
+        if visible.isNull || (visible.width >= displayRect.width * 0.995 && visible.height >= displayRect.height * 0.995) {
+            visible = displayRect.intersection(availableRect)
+        }
+        guard !visible.isNull, visible.width > 1, visible.height > 1,
+              displayRect.width > 1, displayRect.height > 1 else {
+            return (cropRect, clampedContentScale)
+        }
+
+        let vx0 = max(0.0, min(1.0, Double((visible.minX - displayRect.minX) / displayRect.width)))
+        let vy0 = max(0.0, min(1.0, Double((visible.minY - displayRect.minY) / displayRect.height)))
+        let vx1 = max(0.0, min(1.0, Double((visible.maxX - displayRect.minX) / displayRect.width)))
+        let vy1 = max(0.0, min(1.0, Double((visible.maxY - displayRect.minY) / displayRect.height)))
+        let vw = vx1 - vx0
+        let vh = vy1 - vy0
+        guard vw > 0.01, vh > 0.01 else {
+            return (cropRect, clampedContentScale)
+        }
+
+        // Standard full-canvas page (no white margins): compose directly into normalized cropRect
+        if clampedContentScale >= 0.999 {
+            let composed = ScanCropRect(
+                x: cropRect.x + vx0 * cropRect.width,
+                y: cropRect.y + vy0 * cropRect.height,
+                width: vw * cropRect.width,
+                height: vh * cropRect.height
+            ).clamped(minSize: 0.05)
+            return (composed, 1.0)
+        }
+
+        // Page already has centered white margins (`clampedContentScale < 1.0`):
+        let margin = (1.0 - clampedContentScale) / 2.0
+        let contentEnd = 1.0 - margin
+
+        // If the zoomed viewport still encloses the full inner scan, just trim white margins by raising contentScale
+        if vx0 <= margin + 0.002 && vx1 >= contentEnd - 0.002 &&
+           vy0 <= margin + 0.002 && vy1 >= contentEnd - 0.002 {
+            let raised = min(1.0, clampedContentScale / max(vw, vh))
+            return (cropRect, raised)
+        }
+
+        // Otherwise map visible viewport into content-local normalized coordinates and crop into the scan
+        let lx0 = max(0.0, min(1.0, (vx0 - margin) / clampedContentScale))
+        let ly0 = max(0.0, min(1.0, (vy0 - margin) / clampedContentScale))
+        let lx1 = max(0.0, min(1.0, (vx1 - margin) / clampedContentScale))
+        let ly1 = max(0.0, min(1.0, (vy1 - margin) / clampedContentScale))
+        guard (lx1 - lx0) >= 0.05, (ly1 - ly0) >= 0.05 else {
+            return (cropRect, clampedContentScale)
+        }
+        let composed = ScanCropRect(
+            x: cropRect.x + lx0 * cropRect.width,
+            y: cropRect.y + ly0 * cropRect.height,
+            width: (lx1 - lx0) * cropRect.width,
+            height: (ly1 - ly0) * cropRect.height
+        ).clamped(minSize: 0.05)
+        return (composed, 1.0)
     }
 }
