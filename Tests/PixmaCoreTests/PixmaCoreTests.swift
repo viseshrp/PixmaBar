@@ -1480,3 +1480,173 @@ struct GoogleDriveClientTests {
         #expect(state.lock.withLock { state.uploadedBytes } == pdfBytes)
     }
 }
+
+@Suite("Timed Series Scan")
+struct TimedScanSeriesTests {
+
+    @Test("Config strictly clamps 10–60s interval, 2–99 scan count, count modes, and round-trips Codable")
+    func testTimedScanConfigClampingAndCodable() throws {
+        #expect(TimedScanSeriesConfig.clampInterval(-5) == 10)
+        #expect(TimedScanSeriesConfig.clampInterval(9) == 10)
+        #expect(TimedScanSeriesConfig.clampInterval(10) == 10)
+        #expect(TimedScanSeriesConfig.clampInterval(37) == 37)
+        #expect(TimedScanSeriesConfig.clampInterval(60) == 60)
+        #expect(TimedScanSeriesConfig.clampInterval(120) == 60)
+
+        #expect(TimedScanSeriesConfig.clampTotalScans(0) == 2)
+        #expect(TimedScanSeriesConfig.clampTotalScans(1) == 2)
+        #expect(TimedScanSeriesConfig.clampTotalScans(7) == 7)
+        #expect(TimedScanSeriesConfig.clampTotalScans(99) == 99)
+        #expect(TimedScanSeriesConfig.clampTotalScans(250) == 99)
+
+        let fixedCfg = TimedScanSeriesConfig(
+            enabled: true,
+            intervalSeconds: 25,
+            countMode: .fixed,
+            totalScans: 4,
+            delayBeforeFirstScan: true,
+            playSoundCues: false
+        )
+        #expect(fixedCfg.effectiveTargetScans == 4)
+        #expect(fixedCfg.shouldContinue(afterCompletedScans: 0) == true)
+        #expect(fixedCfg.shouldContinue(afterCompletedScans: 3) == true)
+        #expect(fixedCfg.shouldContinue(afterCompletedScans: 4) == false)
+        #expect(fixedCfg.shortActionTitle == "Start 4× Series (25s)")
+
+        let data = try JSONEncoder().encode(fixedCfg)
+        let decoded = try JSONDecoder().decode(TimedScanSeriesConfig.self, from: data)
+        #expect(decoded == fixedCfg)
+
+        let continuousCfg = TimedScanSeriesConfig(
+            enabled: true,
+            intervalSeconds: 60,
+            countMode: .untilStopped,
+            totalScans: 5,
+            delayBeforeFirstScan: false,
+            playSoundCues: true
+        )
+        #expect(continuousCfg.effectiveTargetScans == nil)
+        #expect(continuousCfg.shouldContinue(afterCompletedScans: 100) == true)
+        #expect(continuousCfg.shortActionTitle == "Start Series (60s)")
+    }
+
+    @Test("Fixed-count timed series runs through countdown, +10s extension, pause/resume, and finishes at exact target")
+    func testFixedSeriesLifecycle() {
+        let cfg = TimedScanSeriesConfig(
+            enabled: true,
+            intervalSeconds: 12,
+            countMode: .fixed,
+            totalScans: 3,
+            delayBeforeFirstScan: false,
+            playSoundCues: true
+        )
+        var state = TimedScanSeriesState()
+        state.begin(config: cfg)
+
+        // Immediate scan #1
+        #expect(state.isActive == true)
+        #expect(state.phase == .scanning)
+        #expect(state.scanStepBadge == "Scan 1 of 3")
+        #expect(state.isOnFinalScan == false)
+
+        // Scan #1 completes -> 12s countdown for Scan #2
+        #expect(state.markScanSucceeded(pagesAcquired: 1) == true)
+        #expect(state.phase == .countingDown)
+        #expect(state.completedScans == 1)
+        #expect(state.totalPagesAcquired == 1)
+        #expect(state.remainingSeconds == 12)
+        #expect(state.scanStepBadge == "Scan 2 of 3")
+        #expect(state.countdownElapsedFraction == 0.0)
+
+        // Tick 2 seconds down -> 10s left, then pause & resume preserves exact remaining seconds
+        #expect(state.tickSecond() == false)
+        #expect(state.tickSecond() == false)
+        #expect(state.remainingSeconds == 10)
+        state.pause()
+        #expect(state.phase == .paused)
+        #expect(state.tickSecond() == false)
+        #expect(state.remainingSeconds == 10)
+        state.resume()
+        #expect(state.phase == .countingDown)
+        #expect(state.remainingSeconds == 10)
+
+        // Tick down remaining 10 seconds -> last tick signals scan ready
+        for _ in 0..<9 {
+            #expect(state.tickSecond() == false)
+        }
+        #expect(state.remainingSeconds == 1)
+        #expect(state.tickSecond() == true)
+        #expect(state.remainingSeconds == 0)
+
+        // Scan #2 starts and completes -> countdown for final Scan #3
+        state.markScanStarted()
+        #expect(state.phase == .scanning)
+        #expect(state.markScanSucceeded(pagesAcquired: 1) == true)
+        #expect(state.scanStepBadge == "Scan 3 of 3")
+        #expect(state.isOnFinalScan == true)
+
+        // Extending countdown past 60s updates total denominator and formats as m:ss
+        state.extendCountdown(by: 55)
+        #expect(state.remainingSeconds == 67)
+        #expect(state.currentWaitTotalSeconds == 67)
+        #expect(state.formattedCountdown == "1:07")
+
+        // Final Scan #3 completes -> returns false and cleanly transitions to .idle
+        state.markScanStarted()
+        #expect(state.markScanSucceeded(pagesAcquired: 1) == false)
+        #expect(state.phase == .idle)
+        #expect(state.isActive == false)
+        #expect(state.completedScans == 3)
+        #expect(state.totalPagesAcquired == 3)
+    }
+
+    @Test("Delayed-first series, error pause/recovery, and live mid-series config edits work cleanly")
+    func testDelayedStartErrorRecoveryAndLiveEdits() {
+        var cfg = TimedScanSeriesConfig(
+            enabled: true,
+            intervalSeconds: 10,
+            countMode: .fixed,
+            totalScans: 2,
+            delayBeforeFirstScan: true,
+            playSoundCues: true
+        )
+        var state = TimedScanSeriesState()
+        state.begin(config: cfg)
+
+        // Starts in countdown waiting for Page 1
+        #expect(state.phase == .countingDown)
+        #expect(state.remainingSeconds == 10)
+        #expect(state.countdownHeadline.contains("Place Page 1"))
+
+        // Error during scan pauses cleanly instead of discarding progress
+        state.markScanStarted()
+        state.markScanFailed(message: "Scanner busy")
+        #expect(state.phase == .paused)
+        #expect(state.lastError == "Scanner busy")
+        #expect(state.countdownHeadline.contains("Error"))
+
+        // Resuming clears error and restores countdown
+        state.resume()
+        #expect(state.phase == .countingDown)
+        #expect(state.lastError == nil)
+
+        // Succeeds Scan 1 and Scan 2 after raising totalScans live from 2 -> 4 and interval 10s -> 35s
+        state.markScanStarted()
+        #expect(state.markScanSucceeded(pagesAcquired: 1) == true)
+
+        cfg.totalScans = 4
+        cfg.intervalSeconds = 35
+        #expect(state.syncLiveConfig(cfg) == true)
+        #expect(state.scanStepBadge == "Scan 2 of 4")
+
+        state.markScanStarted()
+        #expect(state.markScanSucceeded(pagesAcquired: 1) == true)
+        #expect(state.remainingSeconds == 35)
+        #expect(state.completedScans == 2)
+
+        // Lowering totalScans down to already-completed count (2) while counting down ends series cleanly
+        cfg.totalScans = 2
+        #expect(state.syncLiveConfig(cfg) == false)
+        #expect(state.phase == .idle)
+    }
+}

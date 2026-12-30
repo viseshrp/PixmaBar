@@ -137,9 +137,9 @@ public struct ScanStudioView: View {
             }
         }
         .onChange(of: store.scannedPages.count) { oldCount, newCount in
-            if oldCount == 0 && newCount > 0 {
+            if oldCount == 0 && newCount > 0 && !store.timedScanState.isActive {
                 inspectorTab = .page
-            } else if newCount == 0 {
+            } else if newCount == 0 && !store.timedScanState.isActive {
                 inspectorTab = .scan
             }
         }
@@ -584,16 +584,50 @@ public struct ScanStudioView: View {
                     .padding(20)
                 }
 
+                if store.timedScanState.phase == .countingDown || store.timedScanState.phase == .paused {
+                    VStack {
+                        timedSeriesCanvasHUD
+                            .padding(.top, 12)
+                            .padding(.horizontal, 14)
+                        Spacer()
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
                 if store.isScanning {
                     VStack(spacing: 12) {
+                        if store.timedScanState.isActive {
+                            Text("TIMED SERIES · \(store.timedScanState.scanStepBadge.uppercased())")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .tracking(0.6)
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 3)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        }
                         ProgressView()
                             .controlSize(.large)
                         Text(store.scanProgressMessage ?? "Scanning…")
                             .font(.system(size: 12.5, weight: .semibold))
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
-                        Button("Cancel Scan", role: .destructive) {
-                            Task { await store.cancelActiveScan() }
+                        if store.timedScanState.isActive {
+                            Text(store.timedScanState.isOnFinalScan
+                                ? "Final scan in this series"
+                                : "Next \(store.timedScanConfig.clampedIntervalSeconds)s timer starts automatically when done")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Button(store.timedScanState.isActive ? "Stop Series" : "Cancel Scan", role: .destructive) {
+                            Task {
+                                if store.timedScanState.isActive {
+                                    await store.stopTimedScanSeries()
+                                } else {
+                                    await store.cancelActiveScan()
+                                }
+                            }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -724,7 +758,7 @@ public struct ScanStudioView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .clipShape(Circle())
-                .disabled(store.selectedPrinter == nil || store.isScanning)
+                .disabled(store.selectedPrinter == nil || store.isScanning || store.timedScanState.isActive)
                 .help("Scan another page into this document")
             }
 
@@ -990,6 +1024,8 @@ public struct ScanStudioView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+
+            timedSeriesConfigCard
 
             GlassCard(padding: 14) {
                 VStack(alignment: .leading, spacing: 11) {
@@ -1716,46 +1752,532 @@ public struct ScanStudioView: View {
         }
     }
 
+    // MARK: - Timed Series Scan Config Card & Live Canvas HUD
+
+    private var timedSeriesConfigCard: some View {
+        let isRunning = store.timedScanState.isActive
+        let isExpanded = store.timedScanConfig.enabled || isRunning
+        let minLiveScans = isRunning
+            ? max(TimedScanSeriesConfig.minTotalScans, store.timedScanState.completedScans + 1)
+            : TimedScanSeriesConfig.minTotalScans
+
+        return GlassCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(spacing: 8) {
+                    Label("TIMED SERIES", systemImage: "timer")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .tracking(0.7)
+                        .foregroundStyle(isExpanded ? Color.accentColor : .secondary)
+
+                    Spacer(minLength: 4)
+
+                    if isRunning {
+                        StatusPill(
+                            title: store.timedScanState.phase == .paused ? "Paused" : "Active",
+                            color: store.timedScanState.phase == .paused ? PixmaTheme.warnAmber : PixmaTheme.okGreen
+                        )
+                    } else {
+                        Toggle("Enable Timed Series", isOn: $store.timedScanConfig.enabled)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .labelsHidden()
+                            .help("Scan multiple pages automatically with a configurable countdown between each")
+                    }
+                }
+
+                if !isExpanded {
+                    Text("Auto-scan a series of pages with a 10–60s countdown between each so you can swap paper at the scanner.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    // 1. Timer Interval (10–60 seconds)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Timer Between Scans")
+                                .font(.system(size: 11.5, weight: .medium))
+                            Spacer()
+                            Text("\(store.timedScanConfig.clampedIntervalSeconds) sec")
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .foregroundStyle(Color.accentColor)
+                                .monospacedDigit()
+                        }
+
+                        Slider(
+                            value: Binding(
+                                get: { Double(store.timedScanConfig.clampedIntervalSeconds) },
+                                set: { store.timedScanConfig.intervalSeconds = TimedScanSeriesConfig.clampInterval(Int($0.rounded())) }
+                            ),
+                            in: Double(TimedScanSeriesConfig.minIntervalSeconds)...Double(TimedScanSeriesConfig.maxIntervalSeconds),
+                            step: 1
+                        )
+
+                        HStack(spacing: 5) {
+                            ForEach(TimedScanSeriesConfig.presetIntervals, id: \.self) { sec in
+                                let isSelected = store.timedScanConfig.clampedIntervalSeconds == sec
+                                Button {
+                                    store.timedScanConfig.intervalSeconds = sec
+                                } label: {
+                                    Text("\(sec)s")
+                                        .font(.system(size: 10.5, weight: isSelected ? .bold : .medium, design: .monospaced))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 3.5)
+                                        .background(
+                                            isSelected ? Color.accentColor : Color.primary.opacity(0.06),
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        )
+                                        .foregroundStyle(isSelected ? .white : .primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    // 2. Total Number of Scans (Fixed Count vs. Until Stopped)
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack {
+                            Text("Total Scans")
+                                .font(.system(size: 11.5, weight: .medium))
+                            Spacer()
+                            if store.timedScanConfig.countMode == .fixed {
+                                Text("\(store.timedScanConfig.clampedTotalScans) scans")
+                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("∞")
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Picker("Scan Count Mode", selection: $store.timedScanConfig.countMode) {
+                            ForEach(TimedScanCountMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+
+                        if store.timedScanConfig.countMode == .fixed {
+                            HStack(spacing: 6) {
+                                Text("Number of scans")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 4)
+                                Button {
+                                    let next = max(minLiveScans, store.timedScanConfig.clampedTotalScans - 1)
+                                    store.timedScanConfig.totalScans = next
+                                } label: {
+                                    Image(systemName: "minus")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .frame(width: 22, height: 22)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(store.timedScanConfig.clampedTotalScans <= minLiveScans)
+
+                                TextField(
+                                    "Scans",
+                                    value: Binding(
+                                        get: { store.timedScanConfig.clampedTotalScans },
+                                        set: { store.timedScanConfig.totalScans = max(minLiveScans, TimedScanSeriesConfig.clampTotalScans($0)) }
+                                    ),
+                                    format: .number
+                                )
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .multilineTextAlignment(.center)
+                                .frame(width: 48)
+
+                                Button {
+                                    let next = min(TimedScanSeriesConfig.maxTotalScans, store.timedScanConfig.clampedTotalScans + 1)
+                                    store.timedScanConfig.totalScans = next
+                                } label: {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .frame(width: 22, height: 22)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(store.timedScanConfig.clampedTotalScans >= TimedScanSeriesConfig.maxTotalScans)
+                            }
+
+                            HStack(spacing: 5) {
+                                ForEach(TimedScanSeriesConfig.presetTotalScans, id: \.self) { count in
+                                    let isSelected = store.timedScanConfig.clampedTotalScans == count
+                                    Button {
+                                        store.timedScanConfig.totalScans = max(minLiveScans, count)
+                                    } label: {
+                                        Text("\(count)")
+                                            .font(.system(size: 10.5, weight: isSelected ? .bold : .medium, design: .monospaced))
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 3.5)
+                                            .background(
+                                                isSelected ? Color.accentColor : Color.primary.opacity(0.06),
+                                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            )
+                                            .foregroundStyle(isSelected ? .white : .primary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(count < minLiveScans)
+                                }
+                            }
+                        } else {
+                            Text("Runs continuously every \(store.timedScanConfig.clampedIntervalSeconds)s until you click Stop Series.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    Divider()
+
+                    // 3. Startup & Audio Cue Options
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle(isOn: $store.timedScanConfig.delayBeforeFirstScan) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Wait before Scan 1")
+                                    .font(.system(size: 12))
+                                Text("Start with a \(store.timedScanConfig.clampedIntervalSeconds)s countdown to place Page 1")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(isRunning)
+
+                        Toggle(isOn: $store.timedScanConfig.playSoundCues) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Audio cues")
+                                    .font(.system(size: 12))
+                                Text("Chime when page finishes & 3-2-1 countdown ticks")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    Text(store.timedScanConfig.summaryDescription)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private var timedSeriesCanvasHUD: some View {
+        let state = store.timedScanState
+        let isError = state.phase == .paused && state.lastError != nil
+        let isPaused = state.phase == .paused
+        let isImminent = state.phase == .countingDown && state.remainingSeconds <= 3
+        let ringTint: Color = isError ? PixmaTheme.dangerRed : (isPaused || isImminent ? PixmaTheme.warnAmber : Color.accentColor)
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                timedSeriesRing(state: state, tint: ringTint, isError: isError, isPaused: isPaused)
+                timedSeriesTextStack(state: state, isError: isError)
+                Spacer(minLength: 6)
+                timedSeriesHUDButtons(state: state, isError: isError, isPaused: isPaused)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    timedSeriesRing(state: state, tint: ringTint, isError: isError, isPaused: isPaused)
+                    timedSeriesTextStack(state: state, isError: isError)
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 6) {
+                    timedSeriesHUDButtons(state: state, isError: isError, isPaused: isPaused)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(ringTint.opacity(0.45), lineWidth: 1.25)
+        )
+        .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+    }
+
+    private func timedSeriesRing(state: TimedScanSeriesState, tint: Color, isError: Bool, isPaused: Bool) -> some View {
+        ZStack {
+            Circle()
+                .stroke(Color.primary.opacity(0.12), lineWidth: 4)
+            Circle()
+                .trim(from: 0, to: CGFloat(state.countdownElapsedFraction))
+                .stroke(tint, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .animation(.linear(duration: 0.35), value: state.remainingSeconds)
+
+            if isError {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(PixmaTheme.dangerRed)
+            } else if isPaused {
+                Image(systemName: "pause.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(PixmaTheme.warnAmber)
+            } else {
+                Text(state.formattedCountdown)
+                    .font(.system(size: 13, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(tint)
+            }
+        }
+        .frame(width: 46, height: 46)
+    }
+
+    private func timedSeriesTextStack(state: TimedScanSeriesState, isError: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(state.countdownHeadline)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if isError, let err = state.lastError {
+                Text(err)
+                    .font(.system(size: 11))
+                    .foregroundStyle(PixmaTheme.dangerRed)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                let donePart = state.completedScans == 0
+                    ? "Starting series"
+                    : "\(state.completedScans) completed"
+                let targetPart = state.config.effectiveTargetScans.map { " of \($0)" } ?? ""
+                Text("\(donePart)\(targetPart) · \(state.config.clampedIntervalSeconds)s timer")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func timedSeriesHUDButtons(state: TimedScanSeriesState, isError: Bool, isPaused: Bool) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                exportBanner = nil
+                store.triggerTimedScanNow()
+            } label: {
+                Label(isError ? "Retry Now" : "Scan Now", systemImage: isError ? "arrow.clockwise" : "forward.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .help(isError ? "Retry this scan immediately" : "Skip remaining wait and scan immediately")
+
+            if !isError {
+                Button("+10s") {
+                    store.addTimeToTimedScan(seconds: 10)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Add 10 extra seconds to this countdown")
+            }
+
+            Button {
+                if isPaused {
+                    store.resumeTimedScanSeries()
+                } else {
+                    store.pauseTimedScanSeries()
+                }
+            } label: {
+                Label(isPaused ? "Resume" : "Pause", systemImage: isPaused ? "play.fill" : "pause.fill")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button(role: .destructive) {
+                Task { await store.stopTimedScanSeries() }
+            } label: {
+                Label("Stop", systemImage: "stop.fill")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Stop the timed scan series and keep all scanned pages")
+        }
+    }
+
     // MARK: Pinned Bottom Action Bar (Always Reachable Without Scrolling)
 
     @ViewBuilder
     private var inspectorActionFooter: some View {
-        if store.scannedPages.isEmpty {
-            Button {
-                exportBanner = nil
-                Task { await store.startScan() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "scanner.fill")
-                    Text(store.scanSettings.source == .adf ? "Scan from Feeder (ADF)" : "Scan Flatbed Page")
-                        .fontWeight(.semibold)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(store.selectedPrinter == nil || store.isScanning)
-        } else {
+        if store.timedScanState.isActive {
             HStack(spacing: 8) {
-                Button {
-                    exportBanner = nil
-                    Task { await store.startScan() }
+                switch store.timedScanState.phase {
+                case .scanning:
+                    Button {} label: {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(store.timedScanState.scanStepBadge)
+                                .fontWeight(.semibold)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .disabled(true)
+
+                case .countingDown:
+                    Button {
+                        exportBanner = nil
+                        store.triggerTimedScanNow()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "forward.fill")
+                            Text("Scan Now (\(store.timedScanState.formattedCountdown))")
+                                .fontWeight(.semibold)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+
+                case .paused:
+                    let hasErr = store.timedScanState.lastError != nil
+                    Button {
+                        exportBanner = nil
+                        if hasErr {
+                            store.triggerTimedScanNow()
+                        } else {
+                            store.resumeTimedScanSeries()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: hasErr ? "arrow.clockwise" : "play.fill")
+                            Text(hasErr ? "Retry Now" : "Resume")
+                                .fontWeight(.semibold)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+
+                case .idle:
+                    EmptyView()
+                }
+
+                Button(role: .destructive) {
+                    Task { await store.stopTimedScanSeries() }
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "scanner.fill")
-                        Text(store.scanSettings.source == .adf ? "Scan ADF" : "Scan Page")
-                            .fontWeight(.medium)
+                        Image(systemName: "stop.fill")
+                        Text("Stop")
+                            .fontWeight(.semibold)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.85)
                     }
-                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.large)
-                .disabled(store.selectedPrinter == nil || store.isScanning)
-                .help("Scan another page using your New Scan defaults")
+                .help("Stop Timed Series and keep all scanned pages")
+            }
+        } else if store.scannedPages.isEmpty {
+            HStack(spacing: 8) {
+                if store.timedScanConfig.enabled {
+                    Button {
+                        exportBanner = nil
+                        store.startTimedScanSeries()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "timer")
+                            Text(store.timedScanConfig.shortActionTitle)
+                                .fontWeight(.semibold)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(store.selectedPrinter == nil || store.isScanning)
+                    .help(store.timedScanConfig.summaryDescription)
+
+                    Button {
+                        exportBanner = nil
+                        Task { await store.startScan() }
+                    } label: {
+                        Image(systemName: "scanner.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .disabled(store.selectedPrinter == nil || store.isScanning)
+                    .help("Run a single one-off scan without timer")
+                } else {
+                    Button {
+                        exportBanner = nil
+                        Task { await store.startScan() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "scanner.fill")
+                            Text(store.scanSettings.source == .adf ? "Scan from Feeder (ADF)" : "Scan Flatbed Page")
+                                .fontWeight(.semibold)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(store.selectedPrinter == nil || store.isScanning)
+
+                    Button {
+                        inspectorTab = .scan
+                        store.timedScanConfig.enabled = true
+                    } label: {
+                        Image(systemName: "timer")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .help("Set up Timed Series Scan (10–60s timer & scan count)")
+                }
+            }
+        } else {
+            HStack(spacing: 8) {
+                if store.timedScanConfig.enabled {
+                    Button {
+                        exportBanner = nil
+                        store.startTimedScanSeries()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "timer")
+                            Text(store.timedScanConfig.effectiveTargetScans.map { "Series (\($0)×)" } ?? "Start Series")
+                                .fontWeight(.medium)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .disabled(store.selectedPrinter == nil || store.isScanning)
+                    .help(store.timedScanConfig.summaryDescription)
+                } else {
+                    Button {
+                        exportBanner = nil
+                        Task { await store.startScan() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "scanner.fill")
+                            Text(store.scanSettings.source == .adf ? "Scan ADF" : "Scan Page")
+                                .fontWeight(.medium)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .disabled(store.selectedPrinter == nil || store.isScanning)
+                    .help("Scan another page using your New Scan defaults")
+                }
 
                 Button {
                     saveScannedDocument()

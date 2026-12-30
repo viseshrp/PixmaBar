@@ -1219,3 +1219,288 @@ public enum ScanCanvasZoom {
         return (composed, 1.0)
     }
 }
+
+// MARK: - Timed Series Scan (Configurable Auto-Interval Multi-Scan)
+
+public enum TimedScanCountMode: String, CaseIterable, Identifiable, Sendable, Codable {
+    case fixed = "Fixed Count"
+    case untilStopped = "Until Stopped"
+
+    public var id: String { rawValue }
+}
+
+public struct TimedScanSeriesConfig: Sendable, Codable, Hashable {
+    public static let minIntervalSeconds: Int = 10
+    public static let maxIntervalSeconds: Int = 60
+    public static let presetIntervals: [Int] = [10, 15, 20, 30, 45, 60]
+
+    public static let minTotalScans: Int = 2
+    public static let maxTotalScans: Int = 99
+    public static let presetTotalScans: [Int] = [2, 3, 5, 10, 15, 20]
+
+    public var enabled: Bool
+    public var intervalSeconds: Int
+    public var countMode: TimedScanCountMode
+    public var totalScans: Int
+    public var delayBeforeFirstScan: Bool
+    public var playSoundCues: Bool
+
+    public init(
+        enabled: Bool = false,
+        intervalSeconds: Int = 15,
+        countMode: TimedScanCountMode = .fixed,
+        totalScans: Int = 5,
+        delayBeforeFirstScan: Bool = false,
+        playSoundCues: Bool = true
+    ) {
+        self.enabled = enabled
+        self.intervalSeconds = Self.clampInterval(intervalSeconds)
+        self.countMode = countMode
+        self.totalScans = Self.clampTotalScans(totalScans)
+        self.delayBeforeFirstScan = delayBeforeFirstScan
+        self.playSoundCues = playSoundCues
+    }
+
+    public static func clampInterval(_ seconds: Int) -> Int {
+        max(minIntervalSeconds, min(maxIntervalSeconds, seconds))
+    }
+
+    public static func clampTotalScans(_ count: Int) -> Int {
+        max(minTotalScans, min(maxTotalScans, count))
+    }
+
+    public var clampedIntervalSeconds: Int {
+        Self.clampInterval(intervalSeconds)
+    }
+
+    public var clampedTotalScans: Int {
+        Self.clampTotalScans(totalScans)
+    }
+
+    /// Returns `nil` when running continuously until manually stopped, or the clamped scan count when fixed.
+    public var effectiveTargetScans: Int? {
+        countMode == .fixed ? clampedTotalScans : nil
+    }
+
+    public func shouldContinue(afterCompletedScans completed: Int) -> Bool {
+        guard let target = effectiveTargetScans else { return true }
+        return completed < target
+    }
+
+    public var shortActionTitle: String {
+        if let target = effectiveTargetScans {
+            return "Start \(target)× Series (\(clampedIntervalSeconds)s)"
+        }
+        return "Start Series (\(clampedIntervalSeconds)s)"
+    }
+
+    public var summaryDescription: String {
+        let interval = "\(clampedIntervalSeconds)s"
+        let firstPhrase = delayBeforeFirstScan ? "waits \(interval) before #1" : "scans #1 immediately"
+        if let target = effectiveTargetScans {
+            return "\(target) scans · \(interval) between each (\(firstPhrase))"
+        }
+        return "Until stopped · \(interval) between each (\(firstPhrase))"
+    }
+}
+
+public enum TimedScanSeriesPhase: String, Sendable, Codable, Hashable {
+    case idle
+    case countingDown
+    case scanning
+    case paused
+}
+
+public struct TimedScanSeriesState: Sendable, Hashable {
+    public var phase: TimedScanSeriesPhase
+    public var config: TimedScanSeriesConfig
+    public var completedScans: Int
+    public var totalPagesAcquired: Int
+    public var remainingSeconds: Int
+    public var currentWaitTotalSeconds: Int
+    public var lastError: String?
+
+    public init(
+        phase: TimedScanSeriesPhase = .idle,
+        config: TimedScanSeriesConfig = TimedScanSeriesConfig(),
+        completedScans: Int = 0,
+        totalPagesAcquired: Int = 0,
+        remainingSeconds: Int = 0,
+        currentWaitTotalSeconds: Int = 15,
+        lastError: String? = nil
+    ) {
+        self.phase = phase
+        self.config = config
+        self.completedScans = completedScans
+        self.totalPagesAcquired = totalPagesAcquired
+        self.remainingSeconds = remainingSeconds
+        self.currentWaitTotalSeconds = currentWaitTotalSeconds
+        self.lastError = lastError
+    }
+
+    public var isActive: Bool {
+        phase != .idle
+    }
+
+    public var nextScanNumber: Int {
+        completedScans + 1
+    }
+
+    /// Fraction elapsed (`0.0` at start of wait -> `1.0` when ready to scan) for progress indicators.
+    public var countdownElapsedFraction: Double {
+        guard currentWaitTotalSeconds > 0 else { return 1.0 }
+        let clampedRem = max(0, min(currentWaitTotalSeconds, remainingSeconds))
+        return 1.0 - (Double(clampedRem) / Double(currentWaitTotalSeconds))
+    }
+
+    public var formattedCountdown: String {
+        let sec = max(0, remainingSeconds)
+        if sec >= 60 {
+            return String(format: "%d:%02d", sec / 60, sec % 60)
+        }
+        return "\(sec)s"
+    }
+
+    public var scanStepBadge: String {
+        if let target = config.effectiveTargetScans {
+            return "Scan \(min(nextScanNumber, target)) of \(target)"
+        }
+        return "Scan \(nextScanNumber)"
+    }
+
+    public var isOnFinalScan: Bool {
+        guard let target = config.effectiveTargetScans else { return false }
+        return nextScanNumber >= target
+    }
+
+    public var countdownHeadline: String {
+        switch phase {
+        case .idle:
+            return "Ready"
+        case .scanning:
+            return "Scanning \(scanStepBadge)…"
+        case .paused:
+            if lastError != nil {
+                return "Timed Series Paused — Scanner Error"
+            }
+            return "Timed Series Paused · Next: \(scanStepBadge)"
+        case .countingDown:
+            if completedScans == 0 {
+                return "Place Page 1 — starts in \(formattedCountdown)"
+            }
+            return "Swap paper — \(scanStepBadge) in \(formattedCountdown)"
+        }
+    }
+
+    public mutating func begin(config: TimedScanSeriesConfig) {
+        self.config = config
+        self.completedScans = 0
+        self.totalPagesAcquired = 0
+        self.lastError = nil
+        let interval = config.clampedIntervalSeconds
+        self.currentWaitTotalSeconds = interval
+        if config.delayBeforeFirstScan {
+            self.phase = .countingDown
+            self.remainingSeconds = interval
+        } else {
+            self.phase = .scanning
+            self.remainingSeconds = 0
+        }
+    }
+
+    /// Updates live configuration mid-series (e.g. changing interval or total scan count while running).
+    /// Returns `false` if the series is currently between scans and has already satisfied the newly lowered target count.
+    @discardableResult
+    public mutating func syncLiveConfig(_ updated: TimedScanSeriesConfig) -> Bool {
+        config = updated
+        guard isActive else { return false }
+        if phase == .countingDown || phase == .paused {
+            if !updated.shouldContinue(afterCompletedScans: completedScans) {
+                phase = .idle
+                remainingSeconds = 0
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Advances the countdown by 1 second. Returns `true` when the timer reaches 0 and the next scan should fire.
+    @discardableResult
+    public mutating func tickSecond() -> Bool {
+        guard phase == .countingDown else { return false }
+        if remainingSeconds > 1 {
+            remainingSeconds -= 1
+            return false
+        }
+        remainingSeconds = 0
+        return true
+    }
+
+    /// Adds extra wait seconds (e.g. `+10s`) while counting down or paused.
+    public mutating func extendCountdown(by extraSeconds: Int = 10) {
+        guard phase == .countingDown || phase == .paused, extraSeconds > 0 else { return }
+        let updated = min(300, max(0, remainingSeconds) + extraSeconds)
+        remainingSeconds = updated
+        currentWaitTotalSeconds = max(currentWaitTotalSeconds, updated)
+    }
+
+    public mutating func markScanStarted() {
+        guard isActive else { return }
+        phase = .scanning
+        remainingSeconds = 0
+        lastError = nil
+    }
+
+    /// Records a successful scan and transitions to either `.countingDown` (returns `true`) or `.idle` (returns `false`, series done).
+    @discardableResult
+    public mutating func markScanSucceeded(pagesAcquired: Int) -> Bool {
+        completedScans += 1
+        totalPagesAcquired += max(0, pagesAcquired)
+        lastError = nil
+        if config.shouldContinue(afterCompletedScans: completedScans) {
+            let interval = config.clampedIntervalSeconds
+            currentWaitTotalSeconds = interval
+            remainingSeconds = interval
+            phase = .countingDown
+            return true
+        } else {
+            phase = .idle
+            remainingSeconds = 0
+            return false
+        }
+    }
+
+    /// Pauses the series on a recoverable error so the user can fix the paper/scanner and retry or stop without losing progress.
+    public mutating func markScanFailed(message: String) {
+        let interval = config.clampedIntervalSeconds
+        phase = .paused
+        lastError = message
+        currentWaitTotalSeconds = interval
+        remainingSeconds = interval
+    }
+
+    public mutating func pause() {
+        guard phase == .countingDown else { return }
+        phase = .paused
+    }
+
+    public mutating func resume() {
+        guard phase == .paused else { return }
+        lastError = nil
+        let interval = config.clampedIntervalSeconds
+        if remainingSeconds <= 0 {
+            remainingSeconds = interval
+            currentWaitTotalSeconds = interval
+        }
+        phase = .countingDown
+    }
+
+    public mutating func reset() {
+        phase = .idle
+        completedScans = 0
+        totalPagesAcquired = 0
+        remainingSeconds = 0
+        currentWaitTotalSeconds = config.clampedIntervalSeconds
+        lastError = nil
+    }
+}

@@ -175,6 +175,8 @@ public final class PrinterStore {
         telemetry.operationalState == .processing
             || !telemetry.activeJobs.isEmpty
             || isScanning
+            || timedScanState.phase == .scanning
+            || timedScanState.phase == .countingDown
             || isSubmittingPrint
             || activeMaintenanceAction != nil
     }
@@ -291,6 +293,21 @@ public final class PrinterStore {
     public var scanProgressMessage: String?
     public var scanProgressIsError: Bool = false
     public var scanValidationResult: WSDScanTicketValidation?
+    public var timedScanConfig: TimedScanSeriesConfig {
+        didSet {
+            if let data = try? JSONEncoder().encode(timedScanConfig) {
+                UserDefaults.standard.set(data, forKey: "pixmabar.timedScanConfig")
+            }
+            handleTimedScanConfigChanged()
+        }
+    }
+    public var timedScanState: TimedScanSeriesState = TimedScanSeriesState() {
+        didSet {
+            if timedScanState.phase != oldValue.phase {
+                rescheduleSyncLoopsIfNeeded()
+            }
+        }
+    }
 
     // MARK: - Google Drive Direct Save State
     public var googleDriveClientConfigured: Bool = false
@@ -358,6 +375,8 @@ public final class PrinterStore {
     @ObservationIgnored private var hasFetchedIconForHost: String?
     @ObservationIgnored private var printPreviewTask: Task<Void, Never>?
     @ObservationIgnored private var currentPreviewMaxHeight: Int = 2400
+    @ObservationIgnored private var timedScanTask: Task<Void, Never>?
+    @ObservationIgnored private var timedScanActivity: NSObjectProtocol?
 
     public init() {
         self.showAdvancedFeatures = UserDefaults.standard.bool(forKey: "pixmabar.showAdvanced")
@@ -376,6 +395,12 @@ public final class PrinterStore {
         self.blackAndWhiteOnlyMode = UserDefaults.standard.bool(forKey: "pixmabar.bwOnlyMode")
         self.selectedGoogleDriveFolderID = UserDefaults.standard.string(forKey: "pixmabar.gdriveFolderID") ?? GoogleDriveFolder.myDriveRoot.id
         self.selectedGoogleDriveFolderName = UserDefaults.standard.string(forKey: "pixmabar.gdriveFolderName") ?? GoogleDriveFolder.myDriveRoot.name
+        if let savedTimedData = UserDefaults.standard.data(forKey: "pixmabar.timedScanConfig"),
+           let decoded = try? JSONDecoder().decode(TimedScanSeriesConfig.self, from: savedTimedData) {
+            self.timedScanConfig = decoded
+        } else {
+            self.timedScanConfig = TimedScanSeriesConfig()
+        }
         self.usageDatabase = usageStore.snapshot()
 
         reloadGoogleDriveKeychainState()
@@ -407,6 +432,9 @@ public final class PrinterStore {
         isSystemSleeping = sleeping
         wakeResumeTask?.cancel()
         if sleeping {
+            if timedScanState.phase == .countingDown {
+                pauseTimedScanSeries()
+            }
             pollTask?.cancel()
             fastPulseTask?.cancel()
             maintenanceLiveTask?.cancel()
@@ -1851,13 +1879,35 @@ public final class PrinterStore {
         }
     }
 
+    private enum SingleScanOutcome {
+        case succeeded(pagesAcquired: Int)
+        case canceled
+        case failed(String)
+    }
+
+    private enum TimedScanAudioCue {
+        case pageComplete
+        case countdownTick
+        case scanStarting
+        case seriesComplete
+        case error
+    }
+
     public func startScan() async {
-        guard let printer = selectedPrinter, !isScanning else { return }
+        _ = await performSingleScan(seriesPrefix: nil)
+    }
+
+    private func performSingleScan(seriesPrefix: String?) async -> SingleScanOutcome {
+        guard let printer = selectedPrinter, !isScanning else {
+            return .failed("Scanner is busy or no printer is selected.")
+        }
         isScanning = true
         scanProgressIsError = false
-        scanProgressMessage = "Initializing WSD Scan (\(scanSettings.source.rawValue), \(scanSettings.dpi.rawValue) DPI)…"
+        let prefix = seriesPrefix.map { "\($0) — " } ?? ""
+        scanProgressMessage = "\(prefix)Initializing WSD Scan (\(scanSettings.source.rawValue), \(scanSettings.dpi.rawValue) DPI)…"
         var createdJobID: Int?
         var completedNormally = false
+        var outcome: SingleScanOutcome = .failed("No pages returned.")
 
         defer {
             isScanning = false
@@ -1876,8 +1926,8 @@ public final class PrinterStore {
             for pageIdx in 1...maxPages {
                 try Task.checkCancellation()
                 scanProgressMessage = scanSettings.source == .adf
-                    ? "Scanning ADF sheet \(pageIdx)…"
-                    : "Scanning flatbed at \(scanSettings.dpi.rawValue) DPI…"
+                    ? "\(prefix)Scanning ADF sheet \(pageIdx)…"
+                    : "\(prefix)Scanning flatbed at \(scanSettings.dpi.rawValue) DPI…"
                 do {
                     let jpegData = try await wsd.retrieveImage(
                         printer: printer,
@@ -1911,7 +1961,7 @@ public final class PrinterStore {
             completedNormally = true
             if acquiredInBatch > 0 {
                 scanProgressIsError = false
-                scanProgressMessage = "Acquired \(acquiredInBatch) page\(acquiredInBatch == 1 ? "" : "s")."
+                scanProgressMessage = "\(prefix)Acquired \(acquiredInBatch) page\(acquiredInBatch == 1 ? "" : "s")."
                 usageStore.recordScan(UsageScanRecord(
                     printerKey: currentPrinterKey,
                     source: scanSettings.source.rawValue,
@@ -1920,26 +1970,35 @@ public final class PrinterStore {
                     colorMode: scanSettings.postColorMode.rawValue
                 ))
                 usageDatabase = usageStore.snapshot()
+                outcome = .succeeded(pagesAcquired: acquiredInBatch)
             } else {
+                let msg = "No pages returned (check document in \(scanSettings.source.rawValue))."
                 scanProgressIsError = true
-                scanProgressMessage = "No pages returned (check document in \(scanSettings.source.rawValue))."
+                scanProgressMessage = msg
+                outcome = .failed(msg)
             }
         } catch WSDError.scannerNotAcceptingJobs {
             let liveCaps = try? await wsd.getScannerElements(printer: printer)
             if let liveCaps { telemetry.scannerCapabilities = liveCaps }
             let liveState = (liveCaps?.state ?? telemetry.scannerCapabilities?.state ?? "").lowercased()
-            scanProgressIsError = true
+            let msg: String
             if scanSettings.source == .adf && liveState == "idle" {
-                scanProgressMessage = "Feeder (ADF) appears empty — load sheets into the top feeder and try again."
+                msg = "Feeder (ADF) appears empty — load sheets into the top feeder and try again."
             } else {
-                scanProgressMessage = "Scanner is busy (Processing) and not accepting jobs. Wait a moment, or press Stop on the Canon MX490 if a prior scan is stuck."
+                msg = "Scanner is busy (Processing) and not accepting jobs. Wait a moment, or press Stop on the Canon MX490 if a prior scan is stuck."
             }
+            scanProgressIsError = true
+            scanProgressMessage = msg
+            outcome = .failed(msg)
         } catch is CancellationError {
             scanProgressIsError = false
             scanProgressMessage = "Scan canceled."
+            outcome = .canceled
         } catch {
+            let msg = "Scan error: \(error.localizedDescription)"
             scanProgressIsError = true
-            scanProgressMessage = "Scan error: \(error.localizedDescription)"
+            scanProgressMessage = msg
+            outcome = .failed(msg)
         }
 
         // Prevent leaving an orphaned WSD scan job locking the MX490 in Processing state if retrieval failed/canceled
@@ -1951,9 +2010,16 @@ public final class PrinterStore {
         if let updatedCaps = try? await wsd.getScannerElements(printer: printer) {
             telemetry.scannerCapabilities = updatedCaps
         }
+        return outcome
     }
 
     public func cancelActiveScan() async {
+        if timedScanState.isActive {
+            timedScanTask?.cancel()
+            timedScanTask = nil
+            endTimedScanActivity()
+            timedScanState.reset()
+        }
         guard let printer = selectedPrinter, let jid = activeScanJobID else { return }
         try? await wsd.cancelScanJob(printer: printer, jobID: jid)
         scanProgressIsError = false
@@ -1963,6 +2029,174 @@ public final class PrinterStore {
         if let updatedCaps = try? await wsd.getScannerElements(printer: printer) {
             telemetry.scannerCapabilities = updatedCaps
         }
+    }
+
+    // MARK: - Timed Series Scan Runner
+
+    public func startTimedScanSeries() {
+        guard selectedPrinter != nil, !isScanning, !timedScanState.isActive else { return }
+        scanProgressIsError = false
+        beginTimedScanActivity()
+        timedScanState.begin(config: timedScanConfig)
+        if timedScanState.phase == .countingDown {
+            scanProgressMessage = "Timed series started — \(timedScanState.countdownHeadline)."
+            scheduleTimedScanCountdown()
+        } else {
+            launchNextTimedSeriesScan()
+        }
+    }
+
+    public func triggerTimedScanNow() {
+        guard timedScanState.isActive, timedScanState.phase != .scanning, !isScanning else { return }
+        launchNextTimedSeriesScan()
+    }
+
+    public func addTimeToTimedScan(seconds: Int = 10) {
+        guard timedScanState.phase == .countingDown || timedScanState.phase == .paused else { return }
+        timedScanState.extendCountdown(by: seconds)
+    }
+
+    public func pauseTimedScanSeries() {
+        guard timedScanState.phase == .countingDown else { return }
+        timedScanTask?.cancel()
+        timedScanTask = nil
+        timedScanState.pause()
+        scanProgressIsError = false
+        scanProgressMessage = "Timed series paused (\(timedScanState.completedScans) scanned so far)."
+    }
+
+    public func resumeTimedScanSeries() {
+        guard timedScanState.phase == .paused else { return }
+        timedScanState.resume()
+        scanProgressIsError = false
+        scanProgressMessage = "Timed series resumed — \(timedScanState.countdownHeadline)."
+        scheduleTimedScanCountdown()
+    }
+
+    public func stopTimedScanSeries() async {
+        let wasScanning = isScanning
+        let kept = timedScanState.totalPagesAcquired
+        timedScanTask?.cancel()
+        timedScanTask = nil
+        endTimedScanActivity()
+        timedScanState.reset()
+        if wasScanning {
+            await cancelActiveScan()
+        }
+        scanProgressIsError = false
+        if kept > 0 {
+            scanProgressMessage = "Timed series stopped — \(kept) scanned page\(kept == 1 ? "" : "s") ready."
+        } else {
+            scanProgressMessage = "Timed series stopped."
+        }
+    }
+
+    private func handleTimedScanConfigChanged() {
+        guard timedScanState.isActive else { return }
+        let stillRunning = timedScanState.syncLiveConfig(timedScanConfig)
+        if !stillRunning {
+            let total = timedScanState.totalPagesAcquired
+            timedScanTask?.cancel()
+            timedScanTask = nil
+            endTimedScanActivity()
+            playTimedScanCue(.seriesComplete)
+            scanProgressIsError = false
+            scanProgressMessage = "Timed series complete — acquired \(total) page\(total == 1 ? "" : "s")."
+        }
+    }
+
+    private func scheduleTimedScanCountdown() {
+        timedScanTask?.cancel()
+        timedScanTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.timedScanState.phase == .countingDown else { return }
+                do {
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, self.timedScanState.phase == .countingDown else { return }
+                let readyToScan = self.timedScanState.tickSecond()
+                if readyToScan {
+                    self.launchNextTimedSeriesScan()
+                    return
+                } else if self.timedScanState.remainingSeconds <= 3 && self.timedScanState.remainingSeconds >= 1 {
+                    self.playTimedScanCue(.countdownTick)
+                }
+            }
+        }
+    }
+
+    private func launchNextTimedSeriesScan() {
+        timedScanTask?.cancel()
+        timedScanState.markScanStarted()
+        playTimedScanCue(.scanStarting)
+        let label = timedScanState.scanStepBadge
+
+        timedScanTask = Task { [weak self] in
+            guard let self else { return }
+            let outcome = await self.performSingleScan(seriesPrefix: label)
+            guard !Task.isCancelled, self.timedScanState.isActive else { return }
+            switch outcome {
+            case .succeeded(let pages):
+                let shouldContinue = self.timedScanState.markScanSucceeded(pagesAcquired: pages)
+                if shouldContinue {
+                    self.playTimedScanCue(.pageComplete)
+                    self.scanProgressIsError = false
+                    self.scanProgressMessage = "\(label) complete — swap paper (\(self.timedScanState.remainingSeconds)s until \(self.timedScanState.scanStepBadge))."
+                    self.scheduleTimedScanCountdown()
+                } else {
+                    let total = self.timedScanState.totalPagesAcquired
+                    let count = self.timedScanState.completedScans
+                    self.timedScanTask = nil
+                    self.endTimedScanActivity()
+                    self.playTimedScanCue(.seriesComplete)
+                    self.scanProgressIsError = false
+                    self.scanProgressMessage = "Timed series complete — finished \(count) scan\(count == 1 ? "" : "s") (\(total) page\(total == 1 ? "" : "s"))."
+                }
+            case .canceled:
+                let kept = self.timedScanState.totalPagesAcquired
+                self.timedScanTask = nil
+                self.endTimedScanActivity()
+                self.timedScanState.reset()
+                self.scanProgressIsError = false
+                self.scanProgressMessage = kept > 0
+                    ? "Timed series canceled — kept \(kept) scanned page\(kept == 1 ? "" : "s")."
+                    : "Timed series canceled."
+            case .failed(let message):
+                self.timedScanTask = nil
+                self.timedScanState.markScanFailed(message: message)
+                self.playTimedScanCue(.error)
+            }
+        }
+    }
+
+    private func beginTimedScanActivity() {
+        endTimedScanActivity()
+        timedScanActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleSystemSleepDisabled],
+            reason: "PixmaBar Timed Series Scan"
+        )
+    }
+
+    private func endTimedScanActivity() {
+        if let token = timedScanActivity {
+            ProcessInfo.processInfo.endActivity(token)
+            timedScanActivity = nil
+        }
+    }
+
+    private func playTimedScanCue(_ cue: TimedScanAudioCue) {
+        guard timedScanConfig.playSoundCues else { return }
+        let name: NSSound.Name
+        switch cue {
+        case .pageComplete: name = NSSound.Name("Glass")
+        case .countdownTick: name = NSSound.Name("Tink")
+        case .scanStarting: name = NSSound.Name("Pop")
+        case .seriesComplete: name = NSSound.Name("Hero")
+        case .error: name = NSSound.Name("Basso")
+        }
+        NSSound(named: name)?.play()
     }
 
     public func updateSelectedScannedPage(_ transform: (inout ScannedPage) -> Void) {
