@@ -535,8 +535,9 @@ public enum ScanImageProcessor {
         return ctx.makeImage()
     }
 
-    /// Resolves target pages and stitch behavior from a user-selected `ScanExportMode`
-    /// so local saves and Google Drive uploads share identical individual & combined export logic.
+    /// Resolves target pages and stitch behavior from a user-selected `ScanExportMode`,
+    /// respecting per-page `includedInExport` checkboxes for batch modes (`.combined` & `.separateFiles`)
+    /// so local Mac saves and Google Drive uploads share identical subset & combined export logic.
     public static func resolveExportTarget(
         allPages: [ScannedPage],
         selectedPageID: UUID?,
@@ -548,15 +549,37 @@ public enum ScanImageProcessor {
         }
         switch mode {
         case .combined:
-            return (allPages, true)
+            return (allPages.filter(\.includedInExport), true)
         case .separateFiles:
-            return (allPages, false)
+            return (allPages.filter(\.includedInExport), false)
         case .currentPageOnly:
             if let id = selectedPageID, let active = allPages.first(where: { $0.id == id }) {
                 return ([active], true)
             }
             return ([allPages[allPages.count - 1]], true)
         }
+    }
+
+    /// Computes the directory where separate files will be written (either the parent directory directly,
+    /// or a new subfolder named after `destinationURL`'s stem when `createSubfolder` is true).
+    public static func separateExportDirectory(for destinationURL: URL, createSubfolder: Bool) -> URL {
+        let parent = destinationURL.deletingLastPathComponent()
+        guard createSubfolder else { return parent }
+        let stem = destinationURL.deletingPathExtension().lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let folderName = stem.isEmpty ? "PixmaBar_Scans" : stem
+        return parent.appendingPathComponent(folderName, isDirectory: true)
+    }
+
+    /// Determines collision-free numeric suffixes for separate per-page exports.
+    /// Preserves original `pageNumber`s when exporting a subset (e.g. P2 & P4 -> `-2`, `-4`),
+    /// falling back to `1...N` if numbers are non-unique or non-positive.
+    public static func separateFileNumbers(for pages: [ScannedPage]) -> [Int] {
+        let raw = pages.map(\.pageNumber)
+        if raw.allSatisfy({ $0 > 0 }) && Set(raw).count == raw.count {
+            return raw
+        }
+        return Array(1...pages.count)
     }
 
     /// Resolves an array of scanned pages for export, optionally applying every page's live canvas zoom & pan.
@@ -724,6 +747,7 @@ public enum ScanImageProcessor {
         _ pages: [ScannedPage],
         format: ScanExportFormat,
         stitchAsSingleDocument: Bool = true,
+        createSubfolderForSeparateFiles: Bool = false,
         outputScale: Double = 1.0,
         applyLiveZoom: Bool = false,
         to destinationURL: URL
@@ -738,9 +762,13 @@ public enum ScanImageProcessor {
                 try writePDF(pages: resolvedPages, outputScale: clampedScale, to: destinationURL)
             } else {
                 let base = destinationURL.deletingPathExtension().lastPathComponent
-                let dir = destinationURL.deletingLastPathComponent()
+                let dir = separateExportDirectory(for: destinationURL, createSubfolder: createSubfolderForSeparateFiles)
+                if createSubfolderForSeparateFiles {
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                }
+                let numbers = separateFileNumbers(for: resolvedPages)
                 for (i, page) in resolvedPages.enumerated() {
-                    let target = dir.appendingPathComponent("\(base)-\(i + 1).pdf")
+                    let target = dir.appendingPathComponent("\(base)-\(numbers[i]).pdf")
                     try writePDF(pages: [page], outputScale: clampedScale, to: target)
                 }
             }
@@ -765,14 +793,18 @@ public enum ScanImageProcessor {
                 let effectiveDPI = max(72, Int((Double(baseDPI) * clampedScale).rounded()))
                 try writeSingleImage(stitched, dpi: effectiveDPI, type: utType, to: destinationURL)
             } else {
-                // Separate image files: write numbered siblings next to chosen base path
+                // Separate image files: write numbered siblings directly or inside a newly created subfolder
                 let base = destinationURL.deletingPathExtension().lastPathComponent
-                let dir = destinationURL.deletingLastPathComponent()
+                let dir = separateExportDirectory(for: destinationURL, createSubfolder: createSubfolderForSeparateFiles)
+                if createSubfolderForSeparateFiles {
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                }
                 let ext = format.fileExtension
+                let numbers = separateFileNumbers(for: resolvedPages)
                 for (i, page) in resolvedPages.enumerated() {
                     guard let raw = renderProcessedCGImage(for: page),
                           let cg = resizeCGImage(raw, scale: clampedScale) else { continue }
-                    let target = dir.appendingPathComponent("\(base)-\(i + 1).\(ext)")
+                    let target = dir.appendingPathComponent("\(base)-\(numbers[i]).\(ext)")
                     let effectiveDPI = max(72, Int((Double(page.dpi) * clampedScale).rounded()))
                     try writeSingleImage(cg, dpi: effectiveDPI, type: utType, to: target)
                 }

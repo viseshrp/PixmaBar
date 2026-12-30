@@ -1190,6 +1190,98 @@ struct ScanImageProcessorTests {
         #expect(currentOnly.pages[0].id == page2.id)
         #expect(currentOnly.stitchAsSingleDocument == true)
     }
+
+    @Test("Per-page export checkboxes filter subsets and create-subfolder writes numbered separate files cleanly")
+    func testSubsetSelectionAndSeparateSubfolderExport() throws {
+        let jpeg = try Self.makeSyntheticDocumentJPEG(width: 120, height: 160)
+        let p1 = ScannedPage(pageNumber: 1, rawJPEGData: jpeg, dpi: 300, includedInExport: false)
+        let p2 = ScannedPage(pageNumber: 2, rawJPEGData: jpeg, dpi: 300, includedInExport: true)
+        let p3 = ScannedPage(pageNumber: 3, rawJPEGData: jpeg, dpi: 300, includedInExport: false)
+        let p4 = ScannedPage(pageNumber: 4, rawJPEGData: jpeg, dpi: 300, includedInExport: true)
+        let allPages = [p1, p2, p3, p4]
+
+        // Subset filtering in Combined and Separate modes respects includedInExport; Current Page ignores checkboxes
+        let combinedSubset = ScanImageProcessor.resolveExportTarget(allPages: allPages, selectedPageID: p1.id, mode: .combined)
+        #expect(combinedSubset.pages.map(\.pageNumber) == [2, 4])
+        #expect(combinedSubset.stitchAsSingleDocument == true)
+
+        let separateSubset = ScanImageProcessor.resolveExportTarget(allPages: allPages, selectedPageID: p1.id, mode: .separateFiles)
+        #expect(separateSubset.pages.map(\.pageNumber) == [2, 4])
+        #expect(separateSubset.stitchAsSingleDocument == false)
+
+        let currentOnly = ScanImageProcessor.resolveExportTarget(allPages: allPages, selectedPageID: p1.id, mode: .currentPageOnly)
+        #expect(currentOnly.pages.map(\.pageNumber) == [1])
+        #expect(currentOnly.stitchAsSingleDocument == true)
+
+        // All unchecked returns empty for batch modes
+        let noneSelected = allPages.map { p -> ScannedPage in
+            var copy = p
+            copy.includedInExport = false
+            return copy
+        }
+        #expect(ScanImageProcessor.resolveExportTarget(allPages: noneSelected, selectedPageID: p2.id, mode: .separateFiles).pages.isEmpty)
+
+        // Suffix helper preserves original page numbers when unique and falls back to 1...N on duplicates
+        #expect(ScanImageProcessor.separateFileNumbers(for: [p2, p4]) == [2, 4])
+        let dupA = ScannedPage(pageNumber: 1, rawJPEGData: jpeg, dpi: 300)
+        let dupB = ScannedPage(pageNumber: 1, rawJPEGData: jpeg, dpi: 300)
+        #expect(ScanImageProcessor.separateFileNumbers(for: [dupA, dupB]) == [1, 2])
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pixmabar_subfolder_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 1. Separate PDFs inside an automatically created subfolder
+        let pdfDest = tmpDir.appendingPathComponent("Tax_Receipts.pdf")
+        try ScanImageProcessor.exportPages(
+            separateSubset.pages,
+            format: .pdf,
+            stitchAsSingleDocument: false,
+            createSubfolderForSeparateFiles: true,
+            outputScale: 1.0,
+            applyLiveZoom: false,
+            to: pdfDest
+        )
+        let expectedPDFSubfolder = ScanImageProcessor.separateExportDirectory(for: pdfDest, createSubfolder: true)
+        #expect(expectedPDFSubfolder.lastPathComponent == "Tax_Receipts")
+        let pdf2 = expectedPDFSubfolder.appendingPathComponent("Tax_Receipts-2.pdf")
+        let pdf4 = expectedPDFSubfolder.appendingPathComponent("Tax_Receipts-4.pdf")
+        #expect(FileManager.default.fileExists(atPath: pdf2.path))
+        #expect(FileManager.default.fileExists(atPath: pdf4.path))
+        #expect(!FileManager.default.fileExists(atPath: tmpDir.appendingPathComponent("Tax_Receipts-2.pdf").path))
+        #expect(PDFDocument(url: pdf2)?.pageCount == 1)
+        #expect(PDFDocument(url: pdf4)?.pageCount == 1)
+
+        // 2. Separate JPEGs inside an automatically created subfolder
+        let jpgDest = tmpDir.appendingPathComponent("ID_Batch.jpg")
+        try ScanImageProcessor.exportPages(
+            separateSubset.pages,
+            format: .jpeg,
+            stitchAsSingleDocument: false,
+            createSubfolderForSeparateFiles: true,
+            outputScale: 1.0,
+            applyLiveZoom: false,
+            to: jpgDest
+        )
+        let expectedJPGSubfolder = ScanImageProcessor.separateExportDirectory(for: jpgDest, createSubfolder: true)
+        #expect(FileManager.default.fileExists(atPath: expectedJPGSubfolder.appendingPathComponent("ID_Batch-2.jpg").path))
+        #expect(FileManager.default.fileExists(atPath: expectedJPGSubfolder.appendingPathComponent("ID_Batch-4.jpg").path))
+
+        // 3. Flat export (createSubfolderForSeparateFiles == false) writes directly into parent directory
+        let flatDest = tmpDir.appendingPathComponent("Flat_Scan.png")
+        try ScanImageProcessor.exportPages(
+            separateSubset.pages,
+            format: .png,
+            stitchAsSingleDocument: false,
+            createSubfolderForSeparateFiles: false,
+            outputScale: 1.0,
+            applyLiveZoom: false,
+            to: flatDest
+        )
+        #expect(FileManager.default.fileExists(atPath: tmpDir.appendingPathComponent("Flat_Scan-2.png").path))
+        #expect(FileManager.default.fileExists(atPath: tmpDir.appendingPathComponent("Flat_Scan-4.png").path))
+    }
 }
 
 @Suite("Google Drive OAuth PKCE & Client Config Parsing")

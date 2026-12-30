@@ -983,6 +983,7 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
     public var cropRect: ScanCropRect
     public var contentScale: Double      // 0.25 ... 1.0 (1.0 = full page, <1.0 = centered on white page with margins)
     public var viewportState: ScanViewportState
+    public var includedInExport: Bool
     public var acquiredAt: Date
 
     public init(
@@ -1000,6 +1001,7 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
         cropRect: ScanCropRect = .full,
         contentScale: Double = 1.0,
         viewportState: ScanViewportState = .identity,
+        includedInExport: Bool = true,
         acquiredAt: Date = Date()
     ) {
         self.id = id
@@ -1016,6 +1018,7 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
         self.cropRect = cropRect.clamped()
         self.contentScale = max(0.25, min(1.0, contentScale))
         self.viewportState = viewportState
+        self.includedInExport = includedInExport
         self.acquiredAt = acquiredAt
     }
 

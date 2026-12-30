@@ -2205,6 +2205,22 @@ public final class PrinterStore {
         transform(&scannedPages[idx])
     }
 
+    public func setScannedPageIncludedInExport(id: UUID, included: Bool) {
+        guard let idx = scannedPages.firstIndex(where: { $0.id == id }) else { return }
+        scannedPages[idx].includedInExport = included
+    }
+
+    public func toggleScannedPageIncludedInExport(id: UUID) {
+        guard let idx = scannedPages.firstIndex(where: { $0.id == id }) else { return }
+        scannedPages[idx].includedInExport.toggle()
+    }
+
+    public func setAllScannedPagesIncludedInExport(_ included: Bool) {
+        for i in scannedPages.indices {
+            scannedPages[i].includedInExport = included
+        }
+    }
+
     @discardableResult
     public func applyAllZoomedPagesFraming() -> Int {
         var appliedCount = 0
@@ -2816,6 +2832,7 @@ public final class PrinterStore {
         fileName: String,
         format: ScanExportFormat,
         stitchAsSingleDocument: Bool,
+        createSubfolderForSeparateFiles: Bool = false,
         outputScale: Double,
         applyLiveZoom: Bool,
         folderID: String?
@@ -2848,6 +2865,7 @@ public final class PrinterStore {
                     pages,
                     format: format,
                     stitchAsSingleDocument: stitchAsSingleDocument,
+                    createSubfolderForSeparateFiles: false,
                     outputScale: outputScale,
                     applyLiveZoom: applyLiveZoom,
                     to: targetURL
@@ -2867,7 +2885,20 @@ public final class PrinterStore {
             }
 
             let mime = GoogleDriveClient.mimeType(for: format)
-            let destFolderID = (folderID == GoogleDriveFolder.myDriveRoot.id) ? nil : folderID
+            let parentFolderID = (folderID == GoogleDriveFolder.myDriveRoot.id) ? nil : folderID
+            var effectiveUploadFolderID = parentFolderID
+            var createdSubfolder: GoogleDriveFolder? = nil
+
+            if !stitchAsSingleDocument && filesToUpload.count > 1 && createSubfolderForSeparateFiles {
+                let stem = (cleanName as NSString).deletingPathExtension
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let subfolderName = stem.isEmpty ? "Canon_MX490_Scans" : stem
+                googleDriveStatusMessage = "Creating Drive subfolder “\(subfolderName)”…"
+                let folder = try await googleDrive.findOrCreateFolder(named: subfolderName, parentID: parentFolderID)
+                createdSubfolder = folder
+                effectiveUploadFolderID = folder.id
+            }
+
             var uploaded: [GoogleDriveUploadResult] = []
 
             for (idx, fileURL) in filesToUpload.enumerated() {
@@ -2879,20 +2910,26 @@ public final class PrinterStore {
                     data: bytes,
                     fileName: fileURL.lastPathComponent,
                     mimeType: mime,
-                    folderID: destFolderID
+                    folderID: effectiveUploadFolderID
                 )
                 uploaded.append(res)
             }
 
-            lastGoogleDriveUploadLink = uploaded.first?.webViewLink
-            let folderName = selectedGoogleDriveFolderName.isEmpty
+            if let createdSubfolder, let folderLink = URL(string: "https://drive.google.com/drive/folders/\(createdSubfolder.id)") {
+                lastGoogleDriveUploadLink = folderLink
+            } else {
+                lastGoogleDriveUploadLink = uploaded.first?.webViewLink
+            }
+            let baseFolderName = selectedGoogleDriveFolderName.isEmpty
                 ? (googleDriveFolders.first(where: { $0.id == (folderID ?? GoogleDriveFolder.myDriveRoot.id) })?.name ?? "Google Drive")
                 : selectedGoogleDriveFolderName
             googleDriveStatusIsError = false
-            if uploaded.count == 1, let first = uploaded.first {
-                googleDriveStatusMessage = "Uploaded \(first.name) to \(folderName)."
+            if let createdSubfolder {
+                googleDriveStatusMessage = "Uploaded \(uploaded.count) separate files into \(baseFolderName) / \(createdSubfolder.name)."
+            } else if uploaded.count == 1, let first = uploaded.first {
+                googleDriveStatusMessage = "Uploaded \(first.name) to \(baseFolderName)."
             } else {
-                googleDriveStatusMessage = "Uploaded \(uploaded.count) files to \(folderName)."
+                googleDriveStatusMessage = "Uploaded \(uploaded.count) separate files to \(baseFolderName)."
             }
             return uploaded
         } catch {

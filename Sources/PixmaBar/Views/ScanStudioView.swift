@@ -20,8 +20,10 @@ public struct ScanStudioView: View {
     @AppStorage("pixmabar.scanExportMode") private var exportModeRaw: String = ScanExportMode.combined.rawValue
     @AppStorage("pixmabar.scanExportScale") private var exportScaleRaw: Int = ScanExportScale.percent100.rawValue
     @AppStorage("pixmabar.scanApplyLiveZoom") private var applyLiveZoomOnExport: Bool = true
+    @AppStorage("pixmabar.scanSeparateInSubfolder") private var separateFilesInSubfolder: Bool = true
     @State private var inspectorTab: ScanInspectorTab = .scan
     @State private var exportBanner: String?
+    @State private var lastLocalExportURL: URL?
     @State private var showGoogleDriveSheet: Bool = false
     @State private var isCropping: Bool = false
     @State private var isAutoCropping: Bool = false
@@ -155,7 +157,9 @@ public struct ScanStudioView: View {
                 exportFormat: exportFormatBinding,
                 exportScale: exportScaleBinding,
                 applyLiveZoom: $applyLiveZoomOnExport,
+                separateFilesInSubfolder: $separateFilesInSubfolder,
                 onUploaded: { summary in
+                    lastLocalExportURL = nil
                     exportBanner = summary
                 }
             )
@@ -650,45 +654,7 @@ public struct ScanStudioView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
                         ForEach(store.scannedPages) { page in
-                            let isSelected = page.id == selectedPage?.id
-                            Button {
-                                store.selectedScannedPageID = page.id
-                            } label: {
-                                VStack(spacing: 4) {
-                                    ZStack(alignment: .topTrailing) {
-                                        if let cg = ScanImageProcessor.renderProcessedCGImage(for: page, maxDimension: 180) {
-                                            Image(nsImage: NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
-                                                .resizable()
-                                                .scaledToFill()
-                                                .frame(width: 50, height: 64)
-                                                .clipped()
-                                                .clipShape(RoundedRectangle(cornerRadius: 5))
-                                        }
-                                        if page.viewportState.isZoomed {
-                                            Text("\(page.viewportState.zoomPercent)%")
-                                                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                                .foregroundStyle(.white)
-                                                .padding(.horizontal, 3.5)
-                                                .padding(.vertical, 1)
-                                                .background(Color.accentColor, in: Capsule())
-                                                .padding(2)
-                                        }
-                                    }
-                                    Text("P\(page.pageNumber)")
-                                        .font(.system(size: 10, weight: isSelected ? .bold : .medium))
-                                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-                                }
-                                .padding(4)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(0.1), lineWidth: isSelected ? 1.5 : 0.75)
-                                )
-                            }
-                            .buttonStyle(.plain)
+                            filmstripThumbnail(for: page)
                         }
                     }
                     .padding(.horizontal, 18)
@@ -710,6 +676,16 @@ public struct ScanStudioView: View {
                         .foregroundStyle(isErr ? PixmaTheme.dangerRed : .secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
+                    if let localURL = lastLocalExportURL, exportBanner != nil {
+                        Button {
+                            NSWorkspace.shared.activateFileViewerSelecting([localURL])
+                        } label: {
+                            Label("Reveal in Finder", systemImage: "folder")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                     if let driveLink = store.lastGoogleDriveUploadLink, exportBanner != nil {
                         Button {
                             NSWorkspace.shared.open(driveLink)
@@ -725,6 +701,78 @@ public struct ScanStudioView: View {
                 .padding(.bottom, 10)
             } else {
                 Spacer().frame(height: 8)
+            }
+        }
+    }
+
+    // MARK: - Filmstrip Thumbnail With Per-Page Export Toggle
+
+    private func filmstripThumbnail(for page: ScannedPage) -> some View {
+        let isSelected = page.id == selectedPage?.id
+        let showCheck = store.scannedPages.count > 1 && exportMode != .currentPageOnly
+        let isIncluded = !showCheck || page.includedInExport
+        let labelColor: Color = isSelected ? .accentColor : (isIncluded ? .secondary : Color.secondary.opacity(0.55))
+
+        return ZStack(alignment: .topLeading) {
+            Button {
+                store.selectedScannedPageID = page.id
+            } label: {
+                VStack(spacing: 4) {
+                    ZStack(alignment: .topTrailing) {
+                        if let cg = ScanImageProcessor.renderProcessedCGImage(for: page, maxDimension: 180) {
+                            Image(nsImage: NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 50, height: 64)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                                .opacity(isIncluded ? 1.0 : 0.42)
+                        }
+                        if page.viewportState.isZoomed {
+                            Text("\(page.viewportState.zoomPercent)%")
+                                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 3.5)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor, in: Capsule())
+                                .padding(2)
+                        }
+                    }
+                    Text("P\(page.pageNumber)")
+                        .font(.system(size: 10, weight: isSelected ? .bold : .medium))
+                        .foregroundStyle(labelColor)
+                }
+                .padding(4)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(
+                            isSelected ? Color.accentColor : Color.primary.opacity(isIncluded ? 0.1 : 0.06),
+                            lineWidth: isSelected ? 1.5 : 0.75
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+
+            if showCheck {
+                Button {
+                    store.toggleScannedPageIncludedInExport(id: page.id)
+                } label: {
+                    Image(systemName: page.includedInExport ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(page.includedInExport ? Color.accentColor : .white)
+                        .background(
+                            Circle()
+                                .fill(page.includedInExport ? Color.white : Color.black.opacity(0.45))
+                                .padding(1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .offset(x: 3, y: 3)
+                .help(page.includedInExport ? "Included in export — click to exclude Page \(page.pageNumber)" : "Excluded from export — click to include Page \(page.pageNumber)")
             }
         }
     }
@@ -1547,8 +1595,25 @@ public struct ScanStudioView: View {
 
                                 Text(exportModeDescription)
                                     .font(.system(size: 10.5))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(target.pages.isEmpty ? PixmaTheme.warnAmber : .secondary)
                                     .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            if exportMode == .separateFiles {
+                                Toggle(isOn: $separateFilesInSubfolder) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text("Put in New Subfolder")
+                                            .font(.system(size: 12, weight: .medium))
+                                        Text(separateFilesInSubfolder
+                                            ? "Creates a folder named after your file and puts all separate files inside it"
+                                            : "Saves numbered files directly into the folder you choose")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
                             }
 
                             Divider()
@@ -1627,6 +1692,7 @@ public struct ScanStudioView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.regular)
+                        .disabled(target.pages.isEmpty)
 
                         Button {
                             showGoogleDriveSheet = true
@@ -1639,8 +1705,13 @@ public struct ScanStudioView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.regular)
+                        .disabled(target.pages.isEmpty)
 
-                        if store.googleDriveSignedIn {
+                        if target.pages.isEmpty {
+                            Text("Check at least 1 page below to enable saving.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(PixmaTheme.warnAmber)
+                        } else if store.googleDriveSignedIn {
                             Text("Drive folder: \(store.selectedGoogleDriveFolderName) (\(store.googleDriveAccountEmail ?? "Connected"))")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
@@ -1650,21 +1721,31 @@ public struct ScanStudioView: View {
                     }
                 }
 
-                // Card 3: Per-Page Breakdown of Included Pages & Settings
+                // Card 3: Per-Page Breakdown & Export Inclusion Checkboxes
                 GlassCard(padding: 14) {
+                    let allowPageChecks = store.scannedPages.count > 1 && exportMode != .currentPageOnly
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack {
+                        HStack(spacing: 6) {
                             Text("PAGES (\(target.pages.count) OF \(store.scannedPages.count) INCLUDED)")
                                 .font(.system(size: 10.5, weight: .bold))
                                 .tracking(0.7)
                                 .foregroundStyle(.secondary)
-                            Spacer()
+                            Spacer(minLength: 4)
+                            if allowPageChecks {
+                                let allSelected = store.scannedPages.allSatisfy(\.includedInExport)
+                                Button(allSelected ? "None" : "All") {
+                                    store.setAllScannedPagesIncludedInExport(!allSelected)
+                                }
+                                .buttonStyle(.link)
+                                .font(.system(size: 10.5))
+                            }
                             if !zoomedPages.isEmpty {
-                                Button("Bake Zooms (\(zoomedPages.count))") {
+                                Button("Bake (\(zoomedPages.count))") {
                                     applyAllZoomedPages()
                                 }
                                 .buttonStyle(.link)
                                 .font(.system(size: 10.5))
+                                .help("Bake all \(zoomedPages.count) zoomed views into pages")
                             }
                         }
 
@@ -1672,50 +1753,65 @@ public struct ScanStudioView: View {
                         ForEach(store.scannedPages) { page in
                             let isCurrent = page.id == selectedPage?.id
                             let isIncluded = includedIDs.contains(page.id)
-                            Button {
-                                store.selectedScannedPageID = page.id
-                                inspectorTab = .page
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Text("P\(page.pageNumber)")
-                                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(isCurrent ? .white : (isIncluded ? Color.accentColor : .secondary))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(
-                                            isCurrent ? Color.accentColor : (isIncluded ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06)),
-                                            in: Capsule()
-                                        )
-
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(Self.pageDetailTags(for: page))
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(isIncluded ? .primary : .secondary)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
-                                        if !isIncluded {
-                                            Text("Not included (Current Page mode)")
-                                                .font(.system(size: 9.5))
-                                                .foregroundStyle(.tertiary)
-                                        }
+                            HStack(spacing: 6) {
+                                if allowPageChecks {
+                                    Button {
+                                        store.toggleScannedPageIncludedInExport(id: page.id)
+                                    } label: {
+                                        Image(systemName: page.includedInExport ? "checkmark.square.fill" : "square")
+                                            .font(.system(size: 14))
+                                            .foregroundStyle(page.includedInExport ? Color.accentColor : .secondary)
                                     }
-
-                                    Spacer(minLength: 4)
-
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(.tertiary)
+                                    .buttonStyle(.plain)
+                                    .help(page.includedInExport ? "Exclude Page \(page.pageNumber) from export" : "Include Page \(page.pageNumber) in export")
                                 }
-                                .padding(.vertical, 5)
-                                .padding(.horizontal, 7)
-                                .opacity(isIncluded ? 1.0 : 0.6)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(isCurrent ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03))
-                                )
+
+                                Button {
+                                    store.selectedScannedPageID = page.id
+                                    inspectorTab = .page
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text("P\(page.pageNumber)")
+                                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(isCurrent ? .white : (isIncluded ? Color.accentColor : .secondary))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(
+                                                isCurrent ? Color.accentColor : (isIncluded ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06)),
+                                                in: Capsule()
+                                            )
+
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(Self.pageDetailTags(for: page))
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(isIncluded ? .primary : .secondary)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
+                                            if !isIncluded {
+                                                Text(exportMode == .currentPageOnly ? "Not included (Current Page mode)" : "Excluded from export")
+                                                    .font(.system(size: 9.5))
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                        }
+
+                                        Spacer(minLength: 4)
+
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("Click to edit Page \(page.pageNumber)")
                             }
-                            .buttonStyle(.plain)
-                            .help("Click to edit Page \(page.pageNumber)")
+                            .padding(.vertical, 5)
+                            .padding(.horizontal, 7)
+                            .opacity(isIncluded ? 1.0 : 0.6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(isCurrent ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03))
+                            )
                         }
                     }
                 }
@@ -2457,17 +2553,27 @@ public struct ScanStudioView: View {
     }
 
     private var exportModeDescription: String {
-        let count = store.scannedPages.count
+        let total = store.scannedPages.count
+        let selectedCount = resolvedExportTarget.pages.count
         let ext = exportFormat.fileExtension.uppercased()
         switch exportMode {
         case .combined:
+            if selectedCount == 0 {
+                return "Select at least 1 page below to combine and export."
+            }
+            let scope = selectedCount == total ? "all \(total)" : "\(selectedCount) selected"
             return exportFormat == .pdf
-                ? "Stitches all \(count) pages into 1 multi-page PDF."
-                : "Stitches all \(count) pages vertically into 1 continuous \(ext) image."
+                ? "Stitches \(scope) pages into 1 multi-page PDF."
+                : "Stitches \(scope) pages vertically into 1 continuous \(ext) image."
         case .separateFiles:
-            return "Exports \(count) individual numbered \(ext) files (one per page)."
+            if selectedCount == 0 {
+                return "Select at least 1 page below to export separately."
+            }
+            let scope = selectedCount == total ? "all \(total)" : "\(selectedCount) selected"
+            let folderSuffix = (selectedCount > 1 && separateFilesInSubfolder) ? " inside a new subfolder" : ""
+            return "Exports \(scope) pages as individual numbered \(ext) files\(folderSuffix)."
         case .currentPageOnly:
-            let pNum = selectedPage?.pageNumber ?? count
+            let pNum = selectedPage?.pageNumber ?? total
             return "Exports only Page \(pNum) as a single \(ext) file."
         }
     }
@@ -2517,14 +2623,16 @@ public struct ScanStudioView: View {
         panel.canCreateDirectories = true
 
         let hasZoomAny = !isCropping && store.scannedPages.contains(where: \.viewportState.isZoomed)
+        let pageStates = store.scannedPages.map { (id: $0.id, number: $0.pageNumber, included: $0.includedInExport) }
 
         let accessory = SaveExportAccessoryController(
             panel: panel,
-            pageCount: store.scannedPages.count,
+            pages: pageStates,
             selectedPageNumber: currentPageNum,
             initialMode: currentMode,
             initialFormat: currentFmt,
             initialScale: currentScale,
+            initialSeparateInSubfolder: separateFilesInSubfolder,
             showZoomCheckbox: hasZoomAny,
             initialApplyZoom: applyLiveZoomOnExport,
             zoomCheckboxTitle: { mode in
@@ -2534,7 +2642,7 @@ public struct ScanStudioView: View {
                     mode: mode
                 )
                 let zoomed = target.pages.filter(\.viewportState.isZoomed)
-                guard !zoomed.isEmpty else { return "Include zoomed framing (none on selected page)" }
+                guard !zoomed.isEmpty else { return "Include zoomed framing (none on selected pages)" }
                 if zoomed.count == 1, let only = zoomed.first {
                     let hint = only.viewportState.zoomScale < 1.0 ? "shrunk on white page" : "close-up framing"
                     return target.pages.count > 1
@@ -2565,7 +2673,10 @@ public struct ScanStudioView: View {
                     selectedPageID: selectedPage?.id,
                     mode: mode
                 )
-                return ScanImageProcessor.combinedSettingsSummary(
+                if target.pages.isEmpty {
+                    return "No pages checked — select at least 1 page above to save."
+                }
+                return "Included edits: " + ScanImageProcessor.combinedSettingsSummary(
                     for: target.pages,
                     includeLiveZoom: applyZoom
                 )
@@ -2581,6 +2692,15 @@ public struct ScanStudioView: View {
             },
             onZoomViewChanged: { enabled in
                 applyLiveZoomOnExport = enabled
+            },
+            onSubfolderChanged: { enabled in
+                separateFilesInSubfolder = enabled
+            },
+            onPageInclusionChanged: { pageID, included in
+                store.setScannedPageIncludedInExport(id: pageID, included: included)
+            },
+            onAllPagesInclusionChanged: { included in
+                store.setAllScannedPagesIncludedInExport(included)
             }
         )
         panel.accessoryView = accessory.view
@@ -2592,12 +2712,19 @@ public struct ScanStudioView: View {
             let chosenFormat = exportFormat
             let chosenScale = exportScale
             let target = resolvedExportTarget
+            guard !target.pages.isEmpty else {
+                exportBanner = "No pages were checked for export — select at least 1 page and try again."
+                inspectorTab = .export
+                return
+            }
             let useZoom = applyLiveZoomOnExport
+            let useSubfolder = separateFilesInSubfolder
             do {
                 try ScanImageProcessor.exportPages(
                     target.pages,
                     format: chosenFormat,
                     stitchAsSingleDocument: target.stitchAsSingleDocument,
+                    createSubfolderForSeparateFiles: useSubfolder,
                     outputScale: chosenScale.factor,
                     applyLiveZoom: useZoom,
                     to: url
@@ -2615,13 +2742,23 @@ public struct ScanStudioView: View {
                 }
                 let detailSuffix = details.isEmpty ? "" : " (\(details.joined(separator: ", ")))"
 
+                store.lastGoogleDriveUploadLink = nil
                 if n > 1 && !target.stitchAsSingleDocument {
-                    exportBanner = "Saved \(n) separate \(chosenFormat.fileExtension.uppercased()) files in \(url.deletingLastPathComponent().lastPathComponent)\(detailSuffix)."
+                    let outputDir = ScanImageProcessor.separateExportDirectory(for: url, createSubfolder: useSubfolder)
+                    lastLocalExportURL = outputDir
+                    if useSubfolder {
+                        exportBanner = "Saved \(n) separate \(chosenFormat.fileExtension.uppercased()) files into new folder “\(outputDir.lastPathComponent)”\(detailSuffix)."
+                    } else {
+                        exportBanner = "Saved \(n) separate \(chosenFormat.fileExtension.uppercased()) files in \(outputDir.lastPathComponent)\(detailSuffix)."
+                    }
                 } else if n > 1 && chosenFormat != .pdf {
+                    lastLocalExportURL = url
                     exportBanner = "Saved stitched \(n)-page image as \(url.lastPathComponent)\(detailSuffix)."
                 } else if n > 1 {
+                    lastLocalExportURL = url
                     exportBanner = "Saved \(n)-page PDF as \(url.lastPathComponent)\(detailSuffix)."
                 } else {
+                    lastLocalExportURL = url
                     exportBanner = "Saved \(url.lastPathComponent)\(detailSuffix)."
                 }
             } catch {
@@ -2843,14 +2980,17 @@ private struct InteractiveCropOverlay: View {
 private final class SaveExportAccessoryController: NSObject {
     let view: NSView
     private weak var panel: NSSavePanel?
-    private let pageCount: Int
+    private var pages: [(id: UUID, number: Int, included: Bool)]
     private let selectedPageNumber: Int
     private let modePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let formatPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let scalePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let dimensionsLabel = NSTextField(labelWithString: "")
+    private let subfolderCheckbox = NSButton(checkboxWithTitle: "Put separate files in a new subfolder (named after Save As)", target: nil, action: nil)
     private let zoomViewCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let combinedSummaryLabel = NSTextField(wrappingLabelWithString: "")
+    private let allPagesButton = NSButton(title: "All", target: nil, action: nil)
+    private var pageCheckboxes: [NSButton] = []
     private let showZoomCheckbox: Bool
     private let zoomCheckboxTitle: (ScanExportMode) -> String
     private let estimateDimensions: (ScanExportMode, ScanExportFormat, ScanExportScale, Bool) -> String
@@ -2859,18 +2999,26 @@ private final class SaveExportAccessoryController: NSObject {
     private let onFormatChanged: (ScanExportFormat) -> Void
     private let onScaleChanged: (ScanExportScale) -> Void
     private let onZoomViewChanged: (Bool) -> Void
+    private let onSubfolderChanged: (Bool) -> Void
+    private let onPageInclusionChanged: (UUID, Bool) -> Void
+    private let onAllPagesInclusionChanged: (Bool) -> Void
     private var selectedMode: ScanExportMode
     private var selectedFormat: ScanExportFormat
     private var selectedScale: ScanExportScale
+    private var separateInSubfolder: Bool
     private var zoomViewEnabled: Bool
+
+    private var pageCount: Int { pages.count }
+    private var includedPageCount: Int { pages.filter(\.included).count }
 
     init(
         panel: NSSavePanel,
-        pageCount: Int,
+        pages: [(id: UUID, number: Int, included: Bool)],
         selectedPageNumber: Int,
         initialMode: ScanExportMode,
         initialFormat: ScanExportFormat,
         initialScale: ScanExportScale,
+        initialSeparateInSubfolder: Bool,
         showZoomCheckbox: Bool,
         initialApplyZoom: Bool,
         zoomCheckboxTitle: @escaping (ScanExportMode) -> String,
@@ -2879,14 +3027,18 @@ private final class SaveExportAccessoryController: NSObject {
         onModeChanged: @escaping (ScanExportMode) -> Void,
         onFormatChanged: @escaping (ScanExportFormat) -> Void,
         onScaleChanged: @escaping (ScanExportScale) -> Void,
-        onZoomViewChanged: @escaping (Bool) -> Void
+        onZoomViewChanged: @escaping (Bool) -> Void,
+        onSubfolderChanged: @escaping (Bool) -> Void,
+        onPageInclusionChanged: @escaping (UUID, Bool) -> Void,
+        onAllPagesInclusionChanged: @escaping (Bool) -> Void
     ) {
         self.panel = panel
-        self.pageCount = pageCount
+        self.pages = pages
         self.selectedPageNumber = selectedPageNumber
         self.selectedMode = initialMode
         self.selectedFormat = initialFormat
         self.selectedScale = initialScale
+        self.separateInSubfolder = initialSeparateInSubfolder
         self.showZoomCheckbox = showZoomCheckbox
         self.zoomViewEnabled = initialApplyZoom
         self.zoomCheckboxTitle = zoomCheckboxTitle
@@ -2896,12 +3048,14 @@ private final class SaveExportAccessoryController: NSObject {
         self.onFormatChanged = onFormatChanged
         self.onScaleChanged = onScaleChanged
         self.onZoomViewChanged = onZoomViewChanged
+        self.onSubfolderChanged = onSubfolderChanged
+        self.onPageInclusionChanged = onPageInclusionChanged
+        self.onAllPagesInclusionChanged = onAllPagesInclusionChanged
 
         var height: CGFloat = 72
-        if pageCount > 1 { height += 32 }
+        if pages.count > 1 { height += 32 + 30 + 26 + 28 }
         if showZoomCheckbox { height += 26 }
-        if pageCount > 1 { height += 26 }
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 476, height: height))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: height))
         self.view = container
         super.init()
 
@@ -2930,7 +3084,65 @@ private final class SaveExportAccessoryController: NSObject {
                 modePopup.centerYAnchor.constraint(equalTo: modeLabel.centerYAnchor),
                 modePopup.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -16),
             ]
-            topAnchor = modeLabel.bottomAnchor
+
+            // Per-page checkbox selector strip
+            let includeLabel = NSTextField(labelWithString: "Include:")
+            includeLabel.font = .systemFont(ofSize: 12)
+            includeLabel.textColor = .secondaryLabelColor
+            includeLabel.alignment = .right
+            includeLabel.translatesAutoresizingMaskIntoConstraints = false
+
+            allPagesButton.bezelStyle = .inline
+            allPagesButton.controlSize = .small
+            allPagesButton.font = .systemFont(ofSize: 11, weight: .medium)
+            allPagesButton.target = self
+            allPagesButton.action = #selector(toggleAllPages)
+            allPagesButton.translatesAutoresizingMaskIntoConstraints = false
+
+            let checkStack = NSStackView()
+            checkStack.orientation = .horizontal
+            checkStack.alignment = .centerY
+            checkStack.spacing = 8
+            checkStack.translatesAutoresizingMaskIntoConstraints = false
+
+            for (idx, p) in pages.enumerated() {
+                let cb = NSButton(checkboxWithTitle: "P\(p.number)", target: self, action: #selector(pageCheckboxDidChange(_:)))
+                cb.controlSize = .small
+                cb.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+                cb.tag = idx
+                cb.state = p.included ? .on : .off
+                pageCheckboxes.append(cb)
+                checkStack.addArrangedSubview(cb)
+            }
+
+            let scroll = NSScrollView()
+            scroll.drawsBackground = false
+            scroll.borderType = .noBorder
+            scroll.hasHorizontalScroller = false
+            scroll.hasVerticalScroller = false
+            scroll.documentView = checkStack
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+
+            container.addSubview(includeLabel)
+            container.addSubview(allPagesButton)
+            container.addSubview(scroll)
+
+            constraints += [
+                includeLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+                includeLabel.topAnchor.constraint(equalTo: modeLabel.bottomAnchor, constant: 11),
+                includeLabel.widthAnchor.constraint(equalToConstant: 82),
+                allPagesButton.leadingAnchor.constraint(equalTo: includeLabel.trailingAnchor, constant: 8),
+                allPagesButton.centerYAnchor.constraint(equalTo: includeLabel.centerYAnchor),
+                scroll.leadingAnchor.constraint(equalTo: allPagesButton.trailingAnchor, constant: 8),
+                scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+                scroll.centerYAnchor.constraint(equalTo: includeLabel.centerYAnchor),
+                scroll.heightAnchor.constraint(equalToConstant: 22),
+                checkStack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+                checkStack.bottomAnchor.constraint(equalTo: scroll.contentView.bottomAnchor),
+                checkStack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            ]
+
+            topAnchor = includeLabel.bottomAnchor
             topOffset = 12
         }
 
@@ -2994,6 +3206,19 @@ private final class SaveExportAccessoryController: NSObject {
 
         var bottomAnchor = scaleLabel.bottomAnchor
 
+        if pageCount > 1 {
+            subfolderCheckbox.state = initialSeparateInSubfolder ? .on : .off
+            subfolderCheckbox.target = self
+            subfolderCheckbox.action = #selector(subfolderDidChange)
+            subfolderCheckbox.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(subfolderCheckbox)
+            constraints += [
+                subfolderCheckbox.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+                subfolderCheckbox.topAnchor.constraint(equalTo: bottomAnchor, constant: 10),
+            ]
+            bottomAnchor = subfolderCheckbox.bottomAnchor
+        }
+
         if showZoomCheckbox {
             zoomViewCheckbox.state = initialApplyZoom ? .on : .off
             zoomViewCheckbox.target = self
@@ -3012,7 +3237,7 @@ private final class SaveExportAccessoryController: NSObject {
             combinedSummaryLabel.textColor = .secondaryLabelColor
             combinedSummaryLabel.maximumNumberOfLines = 2
             combinedSummaryLabel.lineBreakMode = .byTruncatingTail
-            combinedSummaryLabel.preferredMaxLayoutWidth = 444
+            combinedSummaryLabel.preferredMaxLayoutWidth = 468
             combinedSummaryLabel.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(combinedSummaryLabel)
             constraints += [
@@ -3028,12 +3253,14 @@ private final class SaveExportAccessoryController: NSObject {
 
     private func rebuildModePopupItems() {
         modePopup.removeAllItems()
+        let selectedCount = includedPageCount
+        let scope = selectedCount == pageCount ? "all \(pageCount)" : "\(selectedCount) of \(pageCount)"
         let combinedTitle = selectedFormat == .pdf
-            ? "Combined — Stitch all \(pageCount) pages into 1 multi-page PDF"
-            : "Combined — Stitch all \(pageCount) pages into 1 \(selectedFormat.fileExtension.uppercased())"
+            ? "Combined — Stitch \(scope) pages into 1 multi-page PDF"
+            : "Combined — Stitch \(scope) pages into 1 \(selectedFormat.fileExtension.uppercased())"
         let items: [(String, ScanExportMode)] = [
             (combinedTitle, .combined),
-            ("Separate — Save \(pageCount) individual files (one per page)", .separateFiles),
+            ("Separate — Save \(selectedCount) individual file\(selectedCount == 1 ? "" : "s") (one per page)", .separateFiles),
             ("Page \(selectedPageNumber) Only — Save just the current page", .currentPageOnly),
         ]
         for (idx, item) in items.enumerated() {
@@ -3051,8 +3278,17 @@ private final class SaveExportAccessoryController: NSObject {
             zoomViewCheckbox.title = zoomCheckboxTitle(selectedMode)
         }
         if pageCount > 1 {
+            let allowSubset = (selectedMode != .currentPageOnly)
+            let allChecked = includedPageCount == pageCount
+            allPagesButton.title = allChecked ? "None" : "All"
+            allPagesButton.isEnabled = allowSubset
+            for cb in pageCheckboxes {
+                cb.isEnabled = allowSubset
+            }
+            subfolderCheckbox.isEnabled = (selectedMode == .separateFiles && includedPageCount > 1)
             let summary = summarizeCombinedSettings(selectedMode, zoomViewEnabled)
-            combinedSummaryLabel.stringValue = "Included edits: \(summary)"
+            combinedSummaryLabel.stringValue = summary
+            combinedSummaryLabel.textColor = (allowSubset && includedPageCount == 0) ? .systemRed : .secondaryLabelColor
         }
     }
 
@@ -3062,6 +3298,34 @@ private final class SaveExportAccessoryController: NSObject {
         selectedMode = mode
         onModeChanged(mode)
         refreshDynamicLabels()
+    }
+
+    @objc private func pageCheckboxDidChange(_ sender: NSButton) {
+        let idx = sender.tag
+        guard pages.indices.contains(idx) else { return }
+        let included = (sender.state == .on)
+        pages[idx].included = included
+        onPageInclusionChanged(pages[idx].id, included)
+        rebuildModePopupItems()
+        refreshDynamicLabels()
+    }
+
+    @objc private func toggleAllPages() {
+        let targetState = includedPageCount < pageCount
+        for i in pages.indices {
+            pages[i].included = targetState
+            if pageCheckboxes.indices.contains(i) {
+                pageCheckboxes[i].state = targetState ? .on : .off
+            }
+        }
+        onAllPagesInclusionChanged(targetState)
+        rebuildModePopupItems()
+        refreshDynamicLabels()
+    }
+
+    @objc private func subfolderDidChange() {
+        separateInSubfolder = (subfolderCheckbox.state == .on)
+        onSubfolderChanged(separateInSubfolder)
     }
 
     @objc private func formatDidChange() {
@@ -3115,6 +3379,7 @@ private struct GoogleDriveUploadSheet: View {
     @Binding var exportFormat: ScanExportFormat
     @Binding var exportScale: ScanExportScale
     @Binding var applyLiveZoom: Bool
+    @Binding var separateFilesInSubfolder: Bool
     var onUploaded: (String) -> Void
 
     @State private var fileName: String = ""
@@ -3166,17 +3431,25 @@ private struct GoogleDriveUploadSheet: View {
     }
 
     private var destinationDisplayPath: String {
+        let base: String
         if store.selectedGoogleDriveFolderID == GoogleDriveFolder.myDriveRoot.id {
-            return "My Drive"
-        }
-        if let idx = breadcrumbStack.firstIndex(where: { $0.id == store.selectedGoogleDriveFolderID }) {
-            return breadcrumbStack[...idx].map(\.name).joined(separator: " / ")
-        }
-        if visibleFolders.contains(where: { $0.id == store.selectedGoogleDriveFolderID }) && folderSearchText.trimmingCharacters(in: .whitespaces).isEmpty {
+            base = "My Drive"
+        } else if let idx = breadcrumbStack.firstIndex(where: { $0.id == store.selectedGoogleDriveFolderID }) {
+            base = breadcrumbStack[...idx].map(\.name).joined(separator: " / ")
+        } else if visibleFolders.contains(where: { $0.id == store.selectedGoogleDriveFolderID }) && folderSearchText.trimmingCharacters(in: .whitespaces).isEmpty {
             let prefix = breadcrumbStack.map(\.name).joined(separator: " / ")
-            return "\(prefix) / \(store.selectedGoogleDriveFolderName)"
+            base = "\(prefix) / \(store.selectedGoogleDriveFolderName)"
+        } else {
+            base = store.selectedGoogleDriveFolderName
         }
-        return store.selectedGoogleDriveFolderName
+
+        let target = resolvedTarget
+        if !target.stitchAsSingleDocument && target.pages.count > 1 && separateFilesInSubfolder {
+            let stem = (fileName as NSString).deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sub = stem.isEmpty ? "Canon_MX490_Scans" : stem
+            return "\(base) / \(sub) (new folder)"
+        }
+        return base
     }
 
     var body: some View {
@@ -3250,6 +3523,7 @@ private struct GoogleDriveUploadSheet: View {
                                 fileName: fileName,
                                 format: exportFormat,
                                 stitchAsSingleDocument: target.stitchAsSingleDocument,
+                                createSubfolderForSeparateFiles: separateFilesInSubfolder,
                                 outputScale: exportScale.factor,
                                 applyLiveZoom: applyLiveZoom,
                                 folderID: store.selectedGoogleDriveFolderID
@@ -3673,6 +3947,7 @@ private struct GoogleDriveUploadSheet: View {
 
             GlassCard(padding: 11) {
                 let target = resolvedTarget
+                let checkedCount = store.scannedPages.filter(\.includedInExport).count
                 VStack(alignment: .leading, spacing: 9) {
                     if store.scannedPages.count > 1 {
                         VStack(alignment: .leading, spacing: 4) {
@@ -3681,11 +3956,58 @@ private struct GoogleDriveUploadSheet: View {
                                 .foregroundStyle(.secondary)
                             Picker("Pages", selection: $exportMode) {
                                 Text("Combined (1 File)").tag(ScanExportMode.combined)
-                                Text("Separate (\(store.scannedPages.count) Files)").tag(ScanExportMode.separateFiles)
+                                Text("Separate (\(checkedCount) File\(checkedCount == 1 ? "" : "s"))").tag(ScanExportMode.separateFiles)
                                 Text("Page \(selectedPageNumber) Only").tag(ScanExportMode.currentPageOnly)
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
+                        }
+
+                        if exportMode != .currentPageOnly {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 6) {
+                                    Text("Select pages (\(checkedCount) of \(store.scannedPages.count))")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(checkedCount == 0 ? PixmaTheme.warnAmber : .secondary)
+                                    Spacer()
+                                    let allChecked = checkedCount == store.scannedPages.count
+                                    Button(allChecked ? "Uncheck All" : "Select All") {
+                                        store.setAllScannedPagesIncludedInExport(!allChecked)
+                                    }
+                                    .buttonStyle(.link)
+                                    .font(.system(size: 10.5))
+                                }
+
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 5) {
+                                        ForEach(store.scannedPages) { page in
+                                            Button {
+                                                store.toggleScannedPageIncludedInExport(id: page.id)
+                                            } label: {
+                                                HStack(spacing: 3.5) {
+                                                    Image(systemName: page.includedInExport ? "checkmark.square.fill" : "square")
+                                                        .font(.system(size: 10.5))
+                                                    Text("P\(page.pageNumber)")
+                                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                                }
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 3.5)
+                                                .background(
+                                                    page.includedInExport ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05),
+                                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                )
+                                                .foregroundStyle(page.includedInExport ? Color.accentColor : .secondary)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if exportMode == .separateFiles && target.pages.count > 1 {
+                            Toggle("Create a new Drive subfolder for these \(target.pages.count) files", isOn: $separateFilesInSubfolder)
+                                .font(.system(size: 11.5))
                         }
                     }
 
@@ -3709,21 +4031,27 @@ private struct GoogleDriveUploadSheet: View {
                             .font(.system(size: 11.5))
                     }
 
-                    let dims = ScanImageProcessor.estimatedOutputDescription(
-                        for: target.pages,
-                        format: exportFormat,
-                        stitchAsSingleDocument: target.stitchAsSingleDocument,
-                        outputScale: exportScale.factor,
-                        applyLiveZoom: applyLiveZoom
-                    )
-                    let summary = ScanImageProcessor.combinedSettingsSummary(
-                        for: target.pages,
-                        includeLiveZoom: applyLiveZoom
-                    )
-                    Text("\(dims) · \(summary)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if target.pages.isEmpty {
+                        Text("Check at least 1 page above to upload.")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(PixmaTheme.warnAmber)
+                    } else {
+                        let dims = ScanImageProcessor.estimatedOutputDescription(
+                            for: target.pages,
+                            format: exportFormat,
+                            stitchAsSingleDocument: target.stitchAsSingleDocument,
+                            outputScale: exportScale.factor,
+                            applyLiveZoom: applyLiveZoom
+                        )
+                        let summary = ScanImageProcessor.combinedSettingsSummary(
+                            for: target.pages,
+                            includeLiveZoom: applyLiveZoom
+                        )
+                        Text("\(dims) · \(summary)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
         }
