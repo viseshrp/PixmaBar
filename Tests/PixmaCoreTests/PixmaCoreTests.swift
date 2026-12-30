@@ -1177,3 +1177,285 @@ struct ScanImageProcessorTests {
         }
     }
 }
+
+@Suite("Google Drive OAuth PKCE & Client Config Parsing")
+struct GoogleDriveClientTests {
+    @Test("Parses Google Cloud Console Desktop (installed) and web client_secret JSON schemas")
+    func testClientSecretJSONParsing() throws {
+        let installedJSON = Data("""
+        {
+          "installed": {
+            "client_id": "1234567890-abc.apps.googleusercontent.com",
+            "project_id": "pixmabar-drive",
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "client_secret": "GOCSPX-test-secret-123"
+          }
+        }
+        """.utf8)
+        let parsed = try GoogleDriveOAuthClientConfig.parseClientSecretJSON(installedJSON)
+        #expect(parsed.clientID == "1234567890-abc.apps.googleusercontent.com")
+        #expect(parsed.clientSecret == "GOCSPX-test-secret-123")
+        #expect(parsed.projectID == "pixmabar-drive")
+        #expect(parsed.isValid)
+
+        let webJSON = Data("""
+        { "web": { "client_id": "999-web.apps.googleusercontent.com", "client_secret": "sec-web" } }
+        """.utf8)
+        let parsedWeb = try GoogleDriveOAuthClientConfig.parseClientSecretJSON(webJSON)
+        #expect(parsedWeb.clientID == "999-web.apps.googleusercontent.com")
+
+        #expect(throws: GoogleDriveError.self) {
+            _ = try GoogleDriveOAuthClientConfig.parseClientSecretJSON(Data("{\"installed\":{}}".utf8))
+        }
+    }
+
+    @Test("PKCE S256 verifier/challenge, authorization URL, and loopback HTTP callback parsing")
+    func testPKCEAuthURLAndLoopbackParser() {
+        let pkce = GoogleDriveClient.generatePKCE()
+        #expect(pkce.verifier.count >= 43)
+        #expect(pkce.challenge.count == 43)
+        #expect(!pkce.verifier.contains("+") && !pkce.verifier.contains("/") && !pkce.verifier.contains("="))
+        #expect(!pkce.challenge.contains("+") && !pkce.challenge.contains("/") && !pkce.challenge.contains("="))
+
+        let authURL = GoogleDriveClient.buildAuthorizationURL(
+            clientID: "cid.apps.googleusercontent.com",
+            redirectURI: "http://127.0.0.1:54321/callback",
+            state: "xyz123",
+            codeChallenge: pkce.challenge
+        )
+        let comps = URLComponents(url: authURL, resolvingAgainstBaseURL: false)
+        let items = Dictionary(uniqueKeysWithValues: (comps?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(comps?.host == "accounts.google.com")
+        #expect(items["client_id"] == "cid.apps.googleusercontent.com")
+        #expect(items["redirect_uri"] == "http://127.0.0.1:54321/callback")
+        #expect(items["code_challenge_method"] == "S256")
+        #expect(items["access_type"] == "offline")
+        #expect(items["scope"]?.contains("drive.file") == true)
+
+        let reqText = "GET /callback?state=xyz123&code=4%2F0AfJohXtest&scope=email HTTP/1.1\r\nHost: 127.0.0.1:54321\r\n\r\n"
+        let cb = GoogleDriveClient.parseLoopbackCallback(httpRequestText: reqText)
+        #expect(cb.state == "xyz123")
+        #expect(cb.code == "4/0AfJohXtest")
+        #expect(cb.error == nil)
+
+        let deniedText = "GET /callback?error=access_denied&state=xyz123 HTTP/1.1\r\n\r\n"
+        let denied = GoogleDriveClient.parseLoopbackCallback(httpRequestText: deniedText)
+        #expect(denied.error == "access_denied")
+        #expect(denied.code == nil)
+    }
+
+    private final class InMemoryDriveBackend: GoogleDriveCredentialBackend, @unchecked Sendable {
+        private let lock = NSLock()
+        private var config: GoogleDriveOAuthClientConfig?
+        private var tokens: GoogleDriveTokenBundle?
+
+        init(config: GoogleDriveOAuthClientConfig?, tokens: GoogleDriveTokenBundle?) {
+            self.config = config
+            self.tokens = tokens
+        }
+
+        func saveClientConfig(_ config: GoogleDriveOAuthClientConfig) -> Bool {
+            lock.withLock { self.config = config; return true }
+        }
+        func loadClientConfig() -> GoogleDriveOAuthClientConfig? {
+            lock.withLock { self.config }
+        }
+        func deleteClientConfig() {
+            lock.withLock { self.config = nil }
+        }
+        func saveTokenBundle(_ bundle: GoogleDriveTokenBundle) -> Bool {
+            lock.withLock { self.tokens = bundle; return true }
+        }
+        func loadTokenBundle() -> GoogleDriveTokenBundle? {
+            lock.withLock { self.tokens }
+        }
+        func deleteTokenBundle() {
+            lock.withLock { self.tokens = nil }
+        }
+    }
+
+    private final class MockDriveURLProtocol: URLProtocol, @unchecked Sendable {
+        nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            guard let handler = Self.handler else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            do {
+                let (resp, data) = try handler(request)
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                client?.urlProtocol(self, didFailWithError: error)
+            }
+        }
+
+        override func stopLoading() {}
+    }
+
+    private static func readBody(of request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        defer { buf.deallocate() }
+        while stream.hasBytesAvailable {
+            let n = stream.read(buf, maxLength: 4096)
+            if n <= 0 { break }
+            data.append(buf, count: n)
+        }
+        return data
+    }
+
+    @Test("GoogleDriveClient handles folder listing, folder creation, 401 token refresh, and 2-step resumable PDF upload")
+    func testGoogleDriveEndToEndMockedAPI() async throws {
+        let backend = InMemoryDriveBackend(
+            config: GoogleDriveOAuthClientConfig(clientID: "test-cid.apps.googleusercontent.com", clientSecret: "test-secret"),
+            tokens: GoogleDriveTokenBundle(
+                accessToken: "stale-access-token",
+                refreshToken: "valid-refresh-token",
+                expiresAt: Date().addingTimeInterval(3600),
+                accountEmail: "tester@example.com"
+            )
+        )
+
+        final class MockState: @unchecked Sendable {
+            let lock = NSLock()
+            var refreshedCount = 0
+            var createdFolderName: String?
+            var uploadedBytes = Data()
+            var uploadedParentID: String?
+        }
+        let state = MockState()
+
+        MockDriveURLProtocol.handler = { req in
+            let url = req.url!
+            let path = url.path
+            let method = req.httpMethod ?? "GET"
+
+            // 1. OAuth token refresh endpoint
+            if url.host == "oauth2.googleapis.com" && path == "/token" {
+                state.lock.withLock { state.refreshedCount += 1 }
+                let json = Data("""
+                {"access_token":"fresh-access-token","expires_in":3600,"token_type":"Bearer"}
+                """.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, json)
+            }
+
+            // Require fresh token after rejecting stale token with 401 once
+            let auth = req.value(forHTTPHeaderField: "Authorization") ?? ""
+            if url.host == "www.googleapis.com" && auth == "Bearer stale-access-token" {
+                let err = Data("{\"error\":{\"message\":\"Invalid Credentials\"}}".utf8)
+                return (HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)!, err)
+            }
+
+            // 2. Folder list / search
+            if method == "GET" && path == "/drive/v3/files" {
+                let query = url.query ?? ""
+                if query.contains("name%3D'Receipts'") || query.contains("name='Receipts'") {
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{\"files\":[]}".utf8))
+                }
+                let list = Data("""
+                {"files":[{"id":"f_other","name":"Taxes"},{"id":"f_pixma","name":"PixmaBar Scans"}]}
+                """.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, list)
+            }
+
+            // 3. Create folder
+            if method == "POST" && path == "/drive/v3/files" {
+                let body = Self.readBody(of: req)
+                if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let name = obj["name"] as? String {
+                    state.lock.withLock { state.createdFolderName = name }
+                }
+                let created = Data("{\"id\":\"f_receipts\",\"name\":\"Receipts\"}".utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, created)
+            }
+
+            // 4. Resumable upload initiation
+            if method == "POST" && path == "/upload/drive/v3/files" {
+                let body = Self.readBody(of: req)
+                if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let parents = obj["parents"] as? [String] {
+                    state.lock.withLock { state.uploadedParentID = parents.first }
+                }
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Location": "https://upload.example.test/session/abc123"]
+                )!
+                return (resp, Data())
+            }
+
+            // 5. Resumable upload binary PUT
+            if method == "PUT" && url.host == "upload.example.test" {
+                let bytes = Self.readBody(of: req)
+                state.lock.withLock { state.uploadedBytes = bytes }
+                let done = Data("""
+                {"id":"file_999","name":"Combined_Scan.pdf","mimeType":"application/pdf","webViewLink":"https://drive.google.com/file/d/file_999/view","size":"\(bytes.count)"}
+                """.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, done)
+            }
+
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { MockDriveURLProtocol.handler = nil }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockDriveURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+        let client = GoogleDriveClient(session: mockSession, credentialStore: backend)
+
+        // Listing folders triggers 401 -> automatic refresh -> succeeds and floats "PixmaBar Scans" directly after root
+        let folders = try await client.listFolders()
+        #expect(state.lock.withLock { state.refreshedCount } == 1)
+        #expect(backend.loadTokenBundle()?.accessToken == "fresh-access-token")
+        #expect(backend.loadTokenBundle()?.refreshToken == "valid-refresh-token")
+        #expect(folders.map(\.name) == ["My Drive (Root)", "PixmaBar Scans", "Taxes"])
+
+        // Creating a missing folder sends folder metadata and returns created folder
+        let receipts = try await client.findOrCreateFolder(named: "Receipts")
+        #expect(receipts.id == "f_receipts")
+        #expect(state.lock.withLock { state.createdFolderName } == "Receipts")
+
+        // Full Scan-to-Drive stitched multi-page PDF export + resumable upload
+        let tmpPDF = FileManager.default.temporaryDirectory.appendingPathComponent("pixmabar_drive_test_\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: tmpPDF) }
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(data: nil, width: 120, height: 160, bitsPerComponent: 8, bytesPerRow: 480, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(red: 0.9, green: 0.9, blue: 0.9, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 120, height: 160))
+        let cg = ctx.makeImage()!
+        let jpegData = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(jpegData, UTType.jpeg.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, cg, nil)
+        CGImageDestinationFinalize(dest)
+
+        let p1 = ScannedPage(pageNumber: 1, rawJPEGData: jpegData as Data, dpi: 300, rotationDegrees: 90, postColorMode: .documentBW, filterIntensity: 3)
+        let p2 = ScannedPage(pageNumber: 2, rawJPEGData: jpegData as Data, dpi: 300, postColorMode: .documentColor, filterIntensity: 4, contentScale: 0.75)
+        try ScanImageProcessor.exportPages([p1, p2], format: .pdf, stitchAsSingleDocument: true, outputScale: 0.75, applyLiveZoom: true, to: tmpPDF)
+        let pdfBytes = try Data(contentsOf: tmpPDF)
+        #expect(pdfBytes.starts(with: Data("%PDF-".utf8)))
+
+        let uploaded = try await client.uploadFile(
+            data: pdfBytes,
+            fileName: "Combined_Scan.pdf",
+            mimeType: GoogleDriveClient.mimeType(for: .pdf),
+            folderID: receipts.id
+        )
+        #expect(uploaded.fileID == "file_999")
+        #expect(uploaded.name == "Combined_Scan.pdf")
+        #expect(uploaded.webViewLink?.absoluteString == "https://drive.google.com/file/d/file_999/view")
+        #expect(state.lock.withLock { state.uploadedParentID } == "f_receipts")
+        #expect(state.lock.withLock { state.uploadedBytes } == pdfBytes)
+    }
+}
