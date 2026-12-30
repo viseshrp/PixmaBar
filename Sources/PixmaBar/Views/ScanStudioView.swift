@@ -21,6 +21,7 @@ public struct ScanStudioView: View {
     @AppStorage("pixmabar.scanExportScale") private var exportScaleRaw: Int = ScanExportScale.percent100.rawValue
     @State private var inspectorTab: ScanInspectorTab = .scan
     @State private var exportBanner: String?
+    @State private var showGoogleDriveSheet: Bool = false
     @State private var isCropping: Bool = false
     @State private var isAutoCropping: Bool = false
     @State private var panDragStart: CGSize? = nil
@@ -125,6 +126,17 @@ public struct ScanStudioView: View {
         .onChange(of: store.selectedScannedPageID) { _, _ in
             isCropping = false
             panDragStart = nil
+        }
+        .sheet(isPresented: $showGoogleDriveSheet) {
+            GoogleDriveUploadSheet(
+                store: store,
+                exportFormat: exportFormatBinding,
+                exportScale: exportScaleBinding,
+                stitchAsSingleDocument: $stitchAsSingleDocument,
+                onUploaded: { summary in
+                    exportBanner = summary
+                }
+            )
         }
     }
 
@@ -631,18 +643,27 @@ public struct ScanStudioView: View {
             // Status footer
             if let msg = exportBanner ?? store.scanProgressMessage {
                 let isErr = exportBanner == nil && store.scanProgressIsError
-                HStack(alignment: .top, spacing: 6) {
+                HStack(alignment: .center, spacing: 6) {
                     if isErr {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 11.5))
                             .foregroundStyle(PixmaTheme.dangerRed)
-                            .padding(.top, 1)
                     }
                     Text(msg)
                         .font(.system(size: 11.5, weight: isErr ? .medium : .regular))
                         .foregroundStyle(isErr ? PixmaTheme.dangerRed : .secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
+                    if let driveLink = store.lastGoogleDriveUploadLink, exportBanner != nil {
+                        Button {
+                            NSWorkspace.shared.open(driveLink)
+                        } label: {
+                            Label("Open in Drive", systemImage: "arrow.up.right.square")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                 }
                 .padding(.horizontal, 18)
                 .padding(.bottom, 10)
@@ -806,6 +827,11 @@ public struct ScanStudioView: View {
             .help(store.scannedPages.count > 1 && stitchAsSingleDocument
                 ? "Send all \(store.scannedPages.count) stitched pages (with all edits & zooms) to Print Studio"
                 : "Send Page \(page.pageNumber) to Print Studio")
+
+        Button {
+            showGoogleDriveSheet = true
+        } label: { Label("Drive", systemImage: "icloud.and.arrow.up") }
+            .help("Save directly to Google Drive")
 
         Button {
             saveScannedDocument()
@@ -1482,6 +1508,49 @@ public struct ScanStudioView: View {
                         }
                         .toggleStyle(.switch)
                         .controlSize(.small)
+                    }
+                }
+
+                // Direct Save to Google Drive Card
+                GlassCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack {
+                            Label("GOOGLE DRIVE", systemImage: "icloud.and.arrow.up")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .tracking(0.7)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            StatusPill(
+                                title: store.googleDriveSignedIn ? "Connected" : (store.googleDriveClientConfigured ? "Sign In" : "Setup"),
+                                color: store.googleDriveSignedIn ? PixmaTheme.okGreen : (store.googleDriveClientConfigured ? PixmaTheme.warnAmber : .secondary)
+                            )
+                        }
+
+                        if store.googleDriveSignedIn {
+                            let folderName = store.googleDriveFolders.first(where: { $0.id == store.selectedGoogleDriveFolderID })?.name ?? "My Drive"
+                            Text("\(store.googleDriveAccountEmail ?? "Signed in") · \(folderName)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else {
+                            Text("Upload stitched PDFs or images directly to your Google Drive.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Button {
+                            showGoogleDriveSheet = true
+                        } label: {
+                            Label(
+                                store.googleDriveSignedIn ? "Save to Google Drive…" : "Connect & Save to Google Drive…",
+                                systemImage: "icloud.and.arrow.up"
+                            )
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
                     }
                 }
 
@@ -2401,5 +2470,371 @@ private final class SaveExportAccessoryController: NSObject {
         zoomViewEnabled = (zoomViewCheckbox.state == .on)
         onZoomViewChanged(zoomViewEnabled)
         refreshDynamicLabels()
+    }
+}
+
+// MARK: - Direct Save to Google Drive Sheet
+
+private struct GoogleDriveUploadSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var store: PrinterStore
+    @Binding var exportFormat: ScanExportFormat
+    @Binding var exportScale: ScanExportScale
+    @Binding var stitchAsSingleDocument: Bool
+    var onUploaded: (String) -> Void
+
+    @State private var fileName: String = ""
+    @State private var applyAllZooms: Bool = true
+    @State private var showNewFolderRow: Bool = false
+    @State private var newFolderName: String = ""
+    @State private var showManualClientFields: Bool = false
+    @State private var manualClientID: String = ""
+    @State private var manualClientSecret: String = ""
+
+    private var zoomedPages: [ScannedPage] {
+        store.scannedPages.filter(\.viewportState.isZoomed)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Header
+            HStack(spacing: 10) {
+                Image(systemName: "icloud.and.arrow.up.fill")
+                    .font(.system(size: 22))
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Save to Google Drive")
+                        .font(.system(size: 15, weight: .semibold))
+                    if let email = store.googleDriveAccountEmail, store.googleDriveSignedIn {
+                        Text("Signed in as \(email)")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Direct upload via Google Drive API v3")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button("Close") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+
+            Divider()
+
+            if !store.googleDriveSignedIn {
+                setupSection
+            } else {
+                uploadFormSection
+            }
+
+            if let msg = store.googleDriveStatusMessage {
+                HStack(alignment: .top, spacing: 6) {
+                    if store.googleDriveStatusIsError {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(PixmaTheme.dangerRed)
+                    }
+                    Text(msg)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(store.googleDriveStatusIsError ? PixmaTheme.dangerRed : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Divider()
+
+            // Footer
+            HStack {
+                if store.googleDriveSignedIn {
+                    Button("Sign Out", role: .destructive) {
+                        store.signOutGoogleDrive()
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11.5))
+                }
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .buttonStyle(.bordered)
+
+                if store.googleDriveSignedIn {
+                    Button {
+                        Task {
+                            let results = await store.uploadScannedPagesToGoogleDrive(
+                                pages: store.scannedPages,
+                                fileName: fileName,
+                                format: exportFormat,
+                                stitchAsSingleDocument: stitchAsSingleDocument,
+                                outputScale: exportScale.factor,
+                                applyLiveZoom: applyAllZooms,
+                                folderID: store.selectedGoogleDriveFolderID
+                            )
+                            if !results.isEmpty, let msg = store.googleDriveStatusMessage {
+                                onUploaded(msg)
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if store.isUploadingToGoogleDrive {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "icloud.and.arrow.up")
+                            }
+                            Text(store.isUploadingToGoogleDrive ? "Uploading…" : "Upload to Google Drive")
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(store.isUploadingToGoogleDrive || store.scannedPages.isEmpty || fileName.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }
+        .padding(18)
+        .frame(width: 470)
+        .onAppear {
+            store.reloadGoogleDriveKeychainState()
+            let fmt = DateFormatter()
+            fmt.dateFormat = "yyyy-MM-dd_HHmm"
+            fileName = "Canon_MX490_Scan_\(fmt.string(from: Date())).\(exportFormat.fileExtension)"
+            if store.googleDriveSignedIn {
+                Task { await store.refreshGoogleDriveFolders() }
+            }
+        }
+        .onChange(of: exportFormat) { _, newFmt in
+            let base = (fileName as NSString).deletingPathExtension
+            if !base.isEmpty {
+                fileName = "\(base).\(newFmt.fileExtension)"
+            }
+        }
+    }
+
+    private var setupSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            GlassCard(padding: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("1. GOOGLE CLOUD OAUTH CLIENT")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .tracking(0.6)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if store.googleDriveClientConfigured {
+                            Label("Configured", systemImage: "checkmark.circle.fill")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(PixmaTheme.okGreen)
+                        }
+                    }
+
+                    if let preview = store.googleDriveClientIDPreview {
+                        Text("Client ID: \(preview)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Import the Desktop OAuth JSON downloaded from Google Cloud Console (APIs & Services → Credentials).")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            openClientJSONPanel()
+                        } label: {
+                            Label(store.googleDriveClientConfigured ? "Replace JSON…" : "Import client_secret.json…", systemImage: "key.horizontal")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button(showManualClientFields ? "Hide Manual" : "Enter Manually") {
+                            showManualClientFields.toggle()
+                        }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11))
+
+                        Spacer()
+
+                        Button("Cloud Console ↗") {
+                            if let url = URL(string: "https://console.cloud.google.com/apis/credentials") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11))
+                    }
+
+                    if showManualClientFields {
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextField("Client ID (…apps.googleusercontent.com)", text: $manualClientID)
+                                .textFieldStyle(.roundedBorder)
+                            SecureField("Client Secret", text: $manualClientSecret)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Save to Keychain") {
+                                if store.saveGoogleDriveClientCredentials(clientID: manualClientID, clientSecret: manualClientSecret) {
+                                    manualClientSecret = ""
+                                    showManualClientFields = false
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(manualClientID.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                        .padding(.top, 4)
+                    }
+                }
+            }
+
+            GlassCard(padding: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("2. SIGN IN WITH GOOGLE")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .tracking(0.6)
+                        .foregroundStyle(.secondary)
+                    Text("Opens your browser to authorize PixmaBar and saves your refresh token securely in macOS Keychain.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Button {
+                        Task { await store.connectGoogleDrive() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if store.isAuthenticatingGoogleDrive {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "person.badge.key.fill")
+                            }
+                            Text(store.isAuthenticatingGoogleDrive ? "Waiting for Browser Sign-In…" : "Sign in with Google")
+                                .fontWeight(.semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(!store.googleDriveClientConfigured || store.isAuthenticatingGoogleDrive)
+                }
+            }
+        }
+    }
+
+    private var uploadFormSection: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("File Name")
+                    .font(.system(size: 11.5, weight: .medium))
+                TextField("Canon_MX490_Scan.pdf", text: $fileName)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Google Drive Folder")
+                        .font(.system(size: 11.5, weight: .medium))
+                    Spacer()
+                    Button {
+                        Task { await store.refreshGoogleDriveFolders() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(store.isLoadingGoogleDriveFolders)
+                    .help("Refresh Drive folders")
+
+                    Button {
+                        showNewFolderRow.toggle()
+                    } label: {
+                        Label("New Folder", systemImage: "folder.badge.plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
+                Picker("Folder", selection: $store.selectedGoogleDriveFolderID) {
+                    ForEach(store.googleDriveFolders) { folder in
+                        Text(folder.name).tag(folder.id)
+                    }
+                }
+                .labelsHidden()
+
+                if showNewFolderRow {
+                    HStack(spacing: 6) {
+                        TextField("Folder name (e.g. Receipts)", text: $newFolderName)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Create") {
+                            let name = newFolderName
+                            newFolderName = ""
+                            showNewFolderRow = false
+                            Task { await store.createGoogleDriveFolder(named: name) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(newFolderName.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+
+            GlassCard(padding: 11) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Picker("Format", selection: $exportFormat) {
+                            ForEach(ScanExportFormat.allCases) { f in
+                                Text(f.rawValue).tag(f)
+                            }
+                        }
+                        Picker("Size", selection: $exportScale) {
+                            ForEach(ScanExportScale.allCases) { s in
+                                Text(s.displayName).tag(s)
+                            }
+                        }
+                    }
+
+                    if store.scannedPages.count > 1 {
+                        Toggle(
+                            exportFormat == .pdf
+                                ? "Stitch \(store.scannedPages.count) pages into one multi-page PDF"
+                                : "Stitch \(store.scannedPages.count) pages vertically into one \(exportFormat.fileExtension.uppercased())",
+                            isOn: $stitchAsSingleDocument
+                        )
+                        .font(.system(size: 11.5))
+                    }
+
+                    if !zoomedPages.isEmpty {
+                        let list = zoomedPages.prefix(3).map { "P\($0.pageNumber): \($0.viewportState.zoomPercent)%" }.joined(separator: ", ")
+                        let more = zoomedPages.count > 3 ? ", …" : ""
+                        Toggle("Apply zoomed framing (\(list)\(more))", isOn: $applyAllZooms)
+                            .font(.system(size: 11.5))
+                    }
+
+                    let dims = ScanImageProcessor.estimatedOutputDescription(
+                        for: store.scannedPages,
+                        format: exportFormat,
+                        stitchAsSingleDocument: stitchAsSingleDocument,
+                        outputScale: exportScale.factor,
+                        applyLiveZoom: applyAllZooms
+                    )
+                    let summary = ScanImageProcessor.combinedSettingsSummary(
+                        for: store.scannedPages,
+                        includeLiveZoom: applyAllZooms
+                    )
+                    Text("\(dims) · \(summary)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func openClientJSONPanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.message = "Select your Google Cloud Desktop OAuth client_secret_*.json"
+        if panel.runModal() == .OK, let url = panel.url {
+            _ = store.importGoogleDriveClientJSON(url: url)
+        }
     }
 }

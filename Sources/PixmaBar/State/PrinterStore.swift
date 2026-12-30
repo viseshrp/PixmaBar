@@ -292,6 +292,22 @@ public final class PrinterStore {
     public var scanProgressIsError: Bool = false
     public var scanValidationResult: WSDScanTicketValidation?
 
+    // MARK: - Google Drive Direct Save State
+    public var googleDriveClientConfigured: Bool = false
+    public var googleDriveClientIDPreview: String?
+    public var googleDriveSignedIn: Bool = false
+    public var googleDriveAccountEmail: String?
+    public var googleDriveFolders: [GoogleDriveFolder] = [.myDriveRoot]
+    public var selectedGoogleDriveFolderID: String {
+        didSet { UserDefaults.standard.set(selectedGoogleDriveFolderID, forKey: "pixmabar.gdriveFolderID") }
+    }
+    public var isAuthenticatingGoogleDrive: Bool = false
+    public var isLoadingGoogleDriveFolders: Bool = false
+    public var isUploadingToGoogleDrive: Bool = false
+    public var googleDriveStatusMessage: String?
+    public var googleDriveStatusIsError: Bool = false
+    public var lastGoogleDriveUploadLink: URL?
+
     // MARK: - Remote UI (Admin & Maintenance) State
     public var ruiSnapshot: RUISnapshot?
     public var ruiAuthenticated: Bool = true
@@ -320,6 +336,7 @@ public final class PrinterStore {
     private let wsdEvents = WSDEventSubscriber()
     private let privet = PrivetClient()
     private let rui = RemoteUIClient()
+    private let googleDrive = GoogleDriveClient()
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var fastPulseTask: Task<Void, Never>?
     @ObservationIgnored private var maintenanceLiveTask: Task<Void, Never>?
@@ -353,8 +370,10 @@ public final class PrinterStore {
         let styleRaw = UserDefaults.standard.string(forKey: "pixmabar.menuBarStyle") ?? MenuBarDisplayStyle.barsOnly.rawValue
         self.menuBarStyle = MenuBarDisplayStyle(rawValue: styleRaw) ?? .barsOnly
         self.blackAndWhiteOnlyMode = UserDefaults.standard.bool(forKey: "pixmabar.bwOnlyMode")
+        self.selectedGoogleDriveFolderID = UserDefaults.standard.string(forKey: "pixmabar.gdriveFolderID") ?? GoogleDriveFolder.myDriveRoot.id
         self.usageDatabase = usageStore.snapshot()
 
+        reloadGoogleDriveKeychainState()
         applyBlackAndWhiteConstraints()
         startPowerMonitoring()
         rescheduleSyncLoopsIfNeeded()
@@ -2351,6 +2370,250 @@ public final class PrinterStore {
             return "FINE cartridge is not installed properly or cannot be recognized. Reseat the cartridge."
         default:
             return "Canon hardware warning code \(code) reported via BJNP BSCCe telemetry."
+        }
+    }
+
+    // MARK: - Google Drive Direct Save Integration
+
+    public func reloadGoogleDriveKeychainState() {
+        if let cfg = GoogleDriveCredentialStore.loadClientConfig(), cfg.isValid {
+            googleDriveClientConfigured = true
+            let cid = cfg.clientID
+            googleDriveClientIDPreview = cid.count > 28 ? "\(cid.prefix(12))…\(cid.suffix(14))" : cid
+        } else {
+            googleDriveClientConfigured = false
+            googleDriveClientIDPreview = nil
+        }
+
+        if let tokens = GoogleDriveCredentialStore.loadTokenBundle() {
+            googleDriveSignedIn = true
+            googleDriveAccountEmail = tokens.accountEmail
+        } else {
+            googleDriveSignedIn = false
+            googleDriveAccountEmail = nil
+        }
+    }
+
+    @discardableResult
+    public func importGoogleDriveClientJSON(url: URL) -> Bool {
+        do {
+            let data = try Data(contentsOf: url)
+            let config = try GoogleDriveOAuthClientConfig.parseClientSecretJSON(data)
+            guard GoogleDriveCredentialStore.saveClientConfig(config) else {
+                googleDriveStatusIsError = true
+                googleDriveStatusMessage = "Could not store Google OAuth credentials in macOS Keychain."
+                return false
+            }
+            reloadGoogleDriveKeychainState()
+            googleDriveStatusIsError = false
+            googleDriveStatusMessage = "Imported Google OAuth client (\(config.projectID ?? "Desktop App")). Click Sign in with Google to connect."
+            return true
+        } catch {
+            googleDriveStatusIsError = true
+            googleDriveStatusMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func saveGoogleDriveClientCredentials(clientID: String, clientSecret: String) -> Bool {
+        let cfg = GoogleDriveOAuthClientConfig(clientID: clientID, clientSecret: clientSecret)
+        guard cfg.isValid else {
+            googleDriveStatusIsError = true
+            googleDriveStatusMessage = "Enter a valid Google OAuth Client ID."
+            return false
+        }
+        guard GoogleDriveCredentialStore.saveClientConfig(cfg) else {
+            googleDriveStatusIsError = true
+            googleDriveStatusMessage = "Could not store Google OAuth credentials in macOS Keychain."
+            return false
+        }
+        reloadGoogleDriveKeychainState()
+        googleDriveStatusIsError = false
+        googleDriveStatusMessage = "Saved Google OAuth credentials in macOS Keychain."
+        return true
+    }
+
+    public func clearGoogleDriveClientCredentials() {
+        GoogleDriveCredentialStore.deleteTokenBundle()
+        GoogleDriveCredentialStore.deleteClientConfig()
+        googleDriveFolders = [.myDriveRoot]
+        selectedGoogleDriveFolderID = GoogleDriveFolder.myDriveRoot.id
+        reloadGoogleDriveKeychainState()
+        googleDriveStatusIsError = false
+        googleDriveStatusMessage = "Removed Google Drive OAuth credentials from Keychain."
+    }
+
+    public func connectGoogleDrive() async {
+        guard !isAuthenticatingGoogleDrive else { return }
+        reloadGoogleDriveKeychainState()
+        guard googleDriveClientConfigured else {
+            googleDriveStatusIsError = true
+            googleDriveStatusMessage = GoogleDriveError.missingClientCredentials.localizedDescription
+            return
+        }
+        isAuthenticatingGoogleDrive = true
+        googleDriveStatusIsError = false
+        googleDriveStatusMessage = "Opening Google sign-in in your browser…"
+        defer { isAuthenticatingGoogleDrive = false }
+
+        do {
+            let bundle = try await googleDrive.signIn { authURL in
+                await MainActor.run {
+                    _ = NSWorkspace.shared.open(authURL)
+                }
+            }
+            reloadGoogleDriveKeychainState()
+            googleDriveStatusIsError = false
+            googleDriveStatusMessage = "Connected to Google Drive\(bundle.accountEmail.map { " as \($0)" } ?? "")."
+
+            // Ensure default "PixmaBar Scans" folder is ready and load existing folders
+            if selectedGoogleDriveFolderID == GoogleDriveFolder.myDriveRoot.id,
+               let defaultFolder = try? await googleDrive.findOrCreateFolder(named: "PixmaBar Scans") {
+                selectedGoogleDriveFolderID = defaultFolder.id
+            }
+            await refreshGoogleDriveFolders()
+        } catch {
+            googleDriveStatusIsError = true
+            googleDriveStatusMessage = error.localizedDescription
+        }
+    }
+
+    public func signOutGoogleDrive() {
+        Task {
+            await googleDrive.signOut()
+            await MainActor.run {
+                reloadGoogleDriveKeychainState()
+                googleDriveFolders = [.myDriveRoot]
+                selectedGoogleDriveFolderID = GoogleDriveFolder.myDriveRoot.id
+                lastGoogleDriveUploadLink = nil
+                googleDriveStatusIsError = false
+                googleDriveStatusMessage = "Signed out of Google Drive."
+            }
+        }
+    }
+
+    public func refreshGoogleDriveFolders() async {
+        guard googleDriveSignedIn, !isLoadingGoogleDriveFolders else { return }
+        isLoadingGoogleDriveFolders = true
+        defer { isLoadingGoogleDriveFolders = false }
+        do {
+            let folders = try await googleDrive.listFolders()
+            googleDriveFolders = folders
+            if !folders.contains(where: { $0.id == selectedGoogleDriveFolderID }) {
+                selectedGoogleDriveFolderID = folders.first?.id ?? GoogleDriveFolder.myDriveRoot.id
+            }
+        } catch {
+            googleDriveStatusIsError = true
+            googleDriveStatusMessage = error.localizedDescription
+        }
+    }
+
+    public func createGoogleDriveFolder(named name: String) async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard googleDriveSignedIn, !trimmed.isEmpty else { return }
+        isLoadingGoogleDriveFolders = true
+        defer { isLoadingGoogleDriveFolders = false }
+        do {
+            let parent = selectedGoogleDriveFolderID == GoogleDriveFolder.myDriveRoot.id ? nil : selectedGoogleDriveFolderID
+            let created = try await googleDrive.findOrCreateFolder(named: trimmed, parentID: parent)
+            let folders = try await googleDrive.listFolders()
+            googleDriveFolders = folders.contains(where: { $0.id == created.id }) ? folders : (folders + [created])
+            selectedGoogleDriveFolderID = created.id
+            googleDriveStatusIsError = false
+            googleDriveStatusMessage = "Selected Drive folder “\(created.name)”."
+        } catch {
+            googleDriveStatusIsError = true
+            googleDriveStatusMessage = error.localizedDescription
+        }
+    }
+
+    public func uploadScannedPagesToGoogleDrive(
+        pages: [ScannedPage],
+        fileName: String,
+        format: ScanExportFormat,
+        stitchAsSingleDocument: Bool,
+        outputScale: Double,
+        applyLiveZoom: Bool,
+        folderID: String?
+    ) async -> [GoogleDriveUploadResult] {
+        guard !pages.isEmpty, !isUploadingToGoogleDrive else { return [] }
+        isUploadingToGoogleDrive = true
+        googleDriveStatusIsError = false
+        lastGoogleDriveUploadLink = nil
+        googleDriveStatusMessage = "Preparing \(pages.count) page\(pages.count == 1 ? "" : "s") for Google Drive…"
+        defer { isUploadingToGoogleDrive = false }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pixmabar_gdrive_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        do {
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+            let ext = format.fileExtension
+            let cleanName: String = {
+                let trimmed = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallback = "Canon_MX490_Scan.\(ext)"
+                guard !trimmed.isEmpty else { return fallback }
+                return trimmed.lowercased().hasSuffix(".\(ext)") ? trimmed : "\(trimmed).\(ext)"
+            }()
+            let targetURL = tempDir.appendingPathComponent(cleanName)
+
+            try await Task.detached(priority: .userInitiated) {
+                try ScanImageProcessor.exportPages(
+                    pages,
+                    format: format,
+                    stitchAsSingleDocument: stitchAsSingleDocument,
+                    outputScale: outputScale,
+                    applyLiveZoom: applyLiveZoom,
+                    to: targetURL
+                )
+            }.value
+
+            // Collect exported file(s): single file when stitched or 1 page, numbered files when split
+            let filesToUpload: [URL]
+            if stitchAsSingleDocument || pages.count == 1 {
+                filesToUpload = [targetURL]
+            } else {
+                let contents = try FileManager.default.contentsOfDirectory(
+                    at: tempDir,
+                    includingPropertiesForKeys: nil
+                )
+                filesToUpload = contents.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            }
+
+            let mime = GoogleDriveClient.mimeType(for: format)
+            let destFolderID = (folderID == GoogleDriveFolder.myDriveRoot.id) ? nil : folderID
+            var uploaded: [GoogleDriveUploadResult] = []
+
+            for (idx, fileURL) in filesToUpload.enumerated() {
+                googleDriveStatusMessage = filesToUpload.count == 1
+                    ? "Uploading \(fileURL.lastPathComponent) to Google Drive…"
+                    : "Uploading file \(idx + 1) of \(filesToUpload.count) to Google Drive…"
+                let bytes = try Data(contentsOf: fileURL)
+                let res = try await googleDrive.uploadFile(
+                    data: bytes,
+                    fileName: fileURL.lastPathComponent,
+                    mimeType: mime,
+                    folderID: destFolderID
+                )
+                uploaded.append(res)
+            }
+
+            lastGoogleDriveUploadLink = uploaded.first?.webViewLink
+            let folderName = googleDriveFolders.first(where: { $0.id == (folderID ?? GoogleDriveFolder.myDriveRoot.id) })?.name ?? "Google Drive"
+            googleDriveStatusIsError = false
+            if uploaded.count == 1, let first = uploaded.first {
+                googleDriveStatusMessage = "Uploaded \(first.name) to \(folderName)."
+            } else {
+                googleDriveStatusMessage = "Uploaded \(uploaded.count) files to \(folderName)."
+            }
+            return uploaded
+        } catch {
+            googleDriveStatusIsError = true
+            googleDriveStatusMessage = "Google Drive upload failed: \(error.localizedDescription)"
+            return []
         }
     }
 }

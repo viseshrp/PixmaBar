@@ -1,10 +1,15 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 import PixmaCore
 
 /// CodexBar-inspired Preferences window.
 public struct SettingsView: View {
     @Bindable public var store: PrinterStore
     @State private var manualHostField: String = ""
+    @State private var showManualOAuthFields: Bool = false
+    @State private var manualClientID: String = ""
+    @State private var manualClientSecret: String = ""
 
     public init(store: PrinterStore) {
         self.store = store
@@ -74,6 +79,122 @@ public struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            Section("Google Drive (Direct Scan Upload)") {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(store.googleDriveSignedIn ? "Connected to Google Drive" : "Not Connected")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        if let email = store.googleDriveAccountEmail {
+                            Text(email)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        } else if let preview = store.googleDriveClientIDPreview {
+                            Text("OAuth Client: \(preview)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Import your Google Cloud Desktop OAuth JSON to enable 1-click uploads.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 6)
+                    StatusPill(
+                        title: store.googleDriveSignedIn ? "Connected" : (store.googleDriveClientConfigured ? "Ready" : "Setup Needed"),
+                        color: store.googleDriveSignedIn ? PixmaTheme.okGreen : (store.googleDriveClientConfigured ? PixmaTheme.warnAmber : .secondary)
+                    )
+                }
+
+                if store.googleDriveSignedIn {
+                    HStack(spacing: 8) {
+                        Picker("Default Folder", selection: $store.selectedGoogleDriveFolderID) {
+                            ForEach(store.googleDriveFolders) { folder in
+                                Text(folder.name).tag(folder.id)
+                            }
+                        }
+                        Button {
+                            Task { await store.refreshGoogleDriveFolders() }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(store.isLoadingGoogleDriveFolders)
+                        .help("Refresh Google Drive folders")
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        openClientSecretImportPanel()
+                    } label: {
+                        Label(store.googleDriveClientConfigured ? "Replace OAuth JSON…" : "Import OAuth JSON…", systemImage: "key.horizontal")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    if store.googleDriveSignedIn {
+                        Button("Sign Out", role: .destructive) {
+                            store.signOutGoogleDrive()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button {
+                            Task { await store.connectGoogleDrive() }
+                        } label: {
+                            Label(store.isAuthenticatingGoogleDrive ? "Waiting for Browser…" : "Sign in with Google", systemImage: "person.badge.key")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(!store.googleDriveClientConfigured || store.isAuthenticatingGoogleDrive)
+                    }
+
+                    Spacer()
+
+                    Button(showManualOAuthFields ? "Hide Manual" : "Manual ID") {
+                        showManualOAuthFields.toggle()
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11))
+                }
+
+                if showManualOAuthFields {
+                    VStack(alignment: .leading, spacing: 6) {
+                        TextField("OAuth Client ID (…apps.googleusercontent.com)", text: $manualClientID)
+                            .textFieldStyle(.roundedBorder)
+                        SecureField("OAuth Client Secret", text: $manualClientSecret)
+                            .textFieldStyle(.roundedBorder)
+                        HStack {
+                            Button("Save to Keychain") {
+                                if store.saveGoogleDriveClientCredentials(clientID: manualClientID, clientSecret: manualClientSecret) {
+                                    manualClientSecret = ""
+                                    showManualOAuthFields = false
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(manualClientID.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                            if store.googleDriveClientConfigured {
+                                Button("Remove Credentials", role: .destructive) {
+                                    store.clearGoogleDriveClientCredentials()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+
+                if let msg = store.googleDriveStatusMessage {
+                    Text(msg)
+                        .font(.system(size: 11))
+                        .foregroundStyle(store.googleDriveStatusIsError ? PixmaTheme.dangerRed : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             Section("Printer Connection") {
                 if !store.discoveredPrinters.isEmpty {
                     ForEach(store.discoveredPrinters) { p in
@@ -122,6 +243,21 @@ public struct SettingsView: View {
         .frame(minWidth: 460, idealWidth: 520, maxWidth: .infinity, minHeight: 380, idealHeight: 460, maxHeight: .infinity)
         .onAppear {
             manualHostField = store.manualHostInput.isEmpty ? (store.selectedPrinter?.preferredAddress ?? "") : store.manualHostInput
+            store.reloadGoogleDriveKeychainState()
+            if store.googleDriveSignedIn && store.googleDriveFolders.count <= 1 {
+                Task { await store.refreshGoogleDriveFolders() }
+            }
+        }
+    }
+
+    private func openClientSecretImportPanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.message = "Select the Google Cloud Desktop OAuth client_secret_*.json file"
+        if panel.runModal() == .OK, let url = panel.url {
+            _ = store.importGoogleDriveClientJSON(url: url)
         }
     }
 }
