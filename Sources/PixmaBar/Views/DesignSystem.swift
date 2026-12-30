@@ -152,15 +152,16 @@ public struct CartridgeMeterRow: View {
                 Spacer(minLength: 4)
 
                 if cartridge.isLow {
-                    Text(cartridge.health.displayLabel)
+                    let badgeColor = cartridge.isCriticallyLow ? PixmaTheme.dangerRed : PixmaTheme.warnAmber
+                    Text(cartridge.effectiveHealth.displayLabel)
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(cartridge.levelPercent == 0 ? PixmaTheme.dangerRed : PixmaTheme.warnAmber)
+                        .foregroundStyle(badgeColor)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 5.5)
                         .padding(.vertical, 1.5)
                         .background(
-                            Capsule().fill((cartridge.levelPercent == 0 ? PixmaTheme.dangerRed : PixmaTheme.warnAmber).opacity(0.14))
+                            Capsule().fill(badgeColor.opacity(0.14))
                         )
                 }
 
@@ -170,7 +171,7 @@ public struct CartridgeMeterRow: View {
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(1)
-                    .foregroundStyle(cartridge.isLow ? (cartridge.levelPercent == 0 ? PixmaTheme.dangerRed : PixmaTheme.warnAmber) : .primary)
+                    .foregroundStyle(cartridge.isLow ? (cartridge.isCriticallyLow ? PixmaTheme.dangerRed : PixmaTheme.warnAmber) : .primary)
             }
 
             // Progress Track with 15% low-threshold tick (CodexBar signature gauge)
@@ -178,7 +179,7 @@ public struct CartridgeMeterRow: View {
                 let trackWidth = max(0, geo.size.width)
                 let fraction = CGFloat(max(0, min(100, cartridge.levelPercent))) / 100.0
                 let lowFraction = CGFloat(max(0, min(100, cartridge.lowThreshold))) / 100.0
-                let fillWidth = min(trackWidth, max(fraction > 0 ? 6 : 0, trackWidth * fraction))
+                let fillWidth = min(trackWidth, max(fraction > 0 ? 5 : 0, trackWidth * fraction))
                 let notchOffset = min(max(0, trackWidth - 1), trackWidth * lowFraction)
 
                 ZStack(alignment: .leading) {
@@ -186,8 +187,11 @@ public struct CartridgeMeterRow: View {
                         .fill(Color.primary.opacity(0.09))
 
                     if fillWidth > 0 {
+                        let fillStyle: AnyShapeStyle = cartridge.isColor
+                            ? AnyShapeStyle(PixmaTheme.triColorGradient)
+                            : (cartridge.isLow ? AnyShapeStyle(PixmaTheme.warnAmber) : AnyShapeStyle(PixmaTheme.blackInkGradient))
                         Capsule(style: .continuous)
-                            .fill(cartridge.isColor ? AnyShapeStyle(PixmaTheme.triColorGradient) : AnyShapeStyle(PixmaTheme.blackInkGradient))
+                            .fill(fillStyle)
                             .frame(width: fillWidth)
                     } else {
                         // Subtle empty-state warning pulse outline
@@ -203,6 +207,13 @@ public struct CartridgeMeterRow: View {
                 }
             }
             .frame(height: compact ? 7 : 9)
+
+            if !compact && !cartridge.isColor && cartridge.isLow && cartridge.levelPercent > 0 && cartridge.levelPercent <= 10 {
+                Text("Canon estimates ink in 10% steps — cartridge may run dry before reaching 0%.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(PixmaTheme.warnAmber)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }

@@ -80,8 +80,10 @@ public struct AdvancedInspectorView: View {
                             FlowLayout(horizontalSpacing: 18, verticalSpacing: 10) {
                                 kvBadge("IVEC Status", bjnp.status)
                                 kvBadge("Detail", bjnp.statusDetail.isEmpty ? "—" : bjnp.statusDetail)
+                                kvBadge("Support Code", bjnp.activeSupportCode ?? "None")
+                                kvBadge("Operator Call (DOC)", bjnp.operatorCallCode ?? "None")
                                 kvBadge("Warning (DWS)", bjnp.warningCode ?? "None")
-                                kvBadge("Cover (DOC)", bjnp.coverState ?? "—")
+                                kvBadge("Cover", bjnp.coverState ?? "—")
                                 kvBadge("Input Bin", bjnp.inputBin ?? "—")
                             }
                         }

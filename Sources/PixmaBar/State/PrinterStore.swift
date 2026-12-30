@@ -564,8 +564,8 @@ public final class PrinterStore {
             printerKey: currentPrinterKey,
             blackPercent: bk.levelPercent,
             colorPercent: cl.levelPercent,
-            blackHealth: bk.health.rawValue,
-            colorHealth: cl.health.rawValue,
+            blackHealth: bk.effectiveHealth.rawValue,
+            colorHealth: cl.effectiveHealth.rawValue,
             blackModel: bk.modelPartNumber ?? "PG-245",
             colorModel: cl.modelPartNumber ?? "CL-246",
             wifiSignalPercent: ruiSnapshot?.lan.signalStrength,
@@ -715,7 +715,7 @@ public final class PrinterStore {
     }
 
     /// True when the printer needs real attention — suppresses color-only ink warnings when `blackAndWhiteOnlyMode` is active
-    /// while still alerting immediately for Black ink low, cover open, paper jam, paper empty, or stopped errors.
+    /// while still alerting immediately for Black ink low, cover open, paper jam, paper empty (`1003`), active support codes, or stopped errors.
     public var hasEffectiveAttentionWarning: Bool {
         guard telemetry.operationalState != .offline else { return false }
         if !blackAndWhiteOnlyMode {
@@ -723,6 +723,9 @@ public final class PrinterStore {
         }
         if telemetry.operationalState == .stopped { return true }
         if telemetry.bjnpStatus?.isCoverOpen == true { return true }
+        if let code = telemetry.bjnpStatus?.activeSupportCode, !CanonSupportCodeInfo.isInkWarningCode(code) {
+            return true
+        }
         if let bk = telemetry.blackCartridge, bk.isLow { return true }
         let reasonsLower = telemetry.stateReasons.map { $0.lowercased() }
         if reasonsLower.contains(where: { r in
@@ -734,7 +737,7 @@ public final class PrinterStore {
             return true
         }
         if let dws = telemetry.bjnpStatus?.warningCode?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !dws.isEmpty, dws != "1499", dws != "1600", dws != "1688" {
+           !dws.isEmpty, !CanonSupportCodeInfo.isInkWarningCode(dws) {
             return true
         }
         return false
@@ -979,6 +982,8 @@ public final class PrinterStore {
                         || prev?.status != snap.status
                         || prev?.statusDetail != snap.statusDetail
                         || prev?.warningCode != snap.warningCode
+                        || prev?.supportCode != snap.supportCode
+                        || prev?.operatorCallCode != snap.operatorCallCode
                         || prev?.coverState != snap.coverState
                         || prev?.cartridges.map(\.levelPercent) != snap.cartridges.map(\.levelPercent)
 
@@ -992,12 +997,15 @@ public final class PrinterStore {
                                 c.hexColors = match.hexColors
                                 c.lowThreshold = match.lowThreshold
                             }
+                            c.health = c.effectiveHealth
                             enriched.append(c)
                         }
                         updatedTel.cartridges = enriched
                     }
                     let lowerSt = snap.status.lowercased()
-                    if lowerSt == "idle" {
+                    if snap.activeSupportCode != nil && lowerSt != "idle" {
+                        updatedTel.operationalState = .stopped
+                    } else if lowerSt == "idle" {
                         updatedTel.operationalState = .idle
                     } else if lowerSt.contains("print") || lowerSt.contains("busy") || lowerSt == "notready" {
                         updatedTel.operationalState = .processing
@@ -1203,7 +1211,7 @@ public final class PrinterStore {
 
         if let bjnpSnap {
             merged.bjnpStatus = bjnpSnap
-            // Enrich IPP cartridges with BJNP physical cartridge part numbers (CL-246 / PG-245) & CTK health!
+            // Enrich IPP cartridges with BJNP physical cartridge part numbers (CL-246 / PG-245) & normalized health!
             if !bjnpSnap.cartridges.isEmpty {
                 var enriched: [InkCartridge] = []
                 for bCart in bjnpSnap.cartridges {
@@ -1212,6 +1220,7 @@ public final class PrinterStore {
                         c.hexColors = ippMatch.hexColors
                         c.lowThreshold = ippMatch.lowThreshold
                     }
+                    c.health = c.effectiveHealth
                     enriched.append(c)
                 }
                 merged.cartridges = enriched
@@ -1886,7 +1895,7 @@ public final class PrinterStore {
 
             var warnings: [String] = []
             if !settings.colorMode.rendersGrayscale, let colorInk = telemetry.colorCartridge, colorInk.isLow {
-                warnings.append("Color cartridge (\(colorInk.modelPartNumber ?? "CL-246")) is at \(colorInk.levelPercent)% (\(colorInk.health.displayLabel)).")
+                warnings.append("Color cartridge (\(colorInk.modelPartNumber ?? "CL-246")) is at \(colorInk.levelPercent)% (\(colorInk.effectiveHealth.displayLabel)).")
             }
             if settings.borderless && !settings.mediaSize.supportsBorderless {
                 warnings.append("\(settings.mediaSize.shortName) does not support borderless — standard margins applied.")
@@ -2507,42 +2516,82 @@ public final class PrinterStore {
             return items
         }
 
-        // 3. Cover open
+        // 3. Active Canon Support Code / Operator Call (`DOC:` / `current_support_code`) + IPP hardware faults
         let reasonsLower = telemetry.stateReasons.map { $0.lowercased() }
-        if telemetry.bjnpStatus?.isCoverOpen == true || reasonsLower.contains(where: { $0.contains("cover-open") || $0.contains("door-open") }) {
+        let activeSupport = telemetry.bjnpStatus?.activeSupportCode
+        let supportInfo = activeSupport.map { CanonSupportCodeInfo.describe($0) }
+
+        // 3a. Cover open (ONLY for real cover-open codes 1200/1202/1203 or IPP cover-open — never for 1003!)
+        if telemetry.bjnpStatus?.isCoverOpen == true
+            || reasonsLower.contains(where: { $0.contains("cover-open") || $0.contains("door-open") }) {
+            let codeLabel = supportInfo?.category == .coverOpen ? "Support Code \(supportInfo!.code)" : "cover-open"
             items.append(PrinterDiagnostic(
                 id: "cover-open",
                 severity: .critical,
                 iconName: "rectangle.topthird.inset.filled",
-                title: "Printer Cover Is Open",
-                code: "cover-open",
+                title: supportInfo?.category == .coverOpen ? supportInfo!.title : "Printer Cover Is Open",
+                code: codeLabel,
                 explanation: "Close the MX490 top cartridge access cover so printing and scanning can resume."
             ))
         }
 
-        // 4. Paper empty / jam / media mismatch
-        if reasonsLower.contains(where: { $0.contains("media-jam") }) {
+        // 4. Paper jam / out of paper (`1003`, `media-empty-error`) / mismatch / other active support code
+        if supportInfo?.category == .paperJam || reasonsLower.contains(where: { $0.contains("media-jam") }) {
+            let codeStr = supportInfo?.category == .paperJam ? "Support Code \(supportInfo!.code) · media-jam" : "media-jam"
             items.append(PrinterDiagnostic(
                 id: "media-jam",
                 severity: .critical,
                 iconName: "exclamationmark.triangle.fill",
-                title: "Paper Jam Detected",
-                code: "media-jam",
-                explanation: "Clear any jammed paper from the front tray or rear transport, then run Paper Feed Roller Cleaning if jams recur.",
-                primaryActionTitle: "Open Roller Cleaning",
-                primaryAction: .openMaintenance(.maintenanceActions)
+                title: supportInfo?.category == .paperJam ? supportInfo!.title : "Paper Jam Detected",
+                code: codeStr,
+                explanation: supportInfo?.category == .paperJam
+                    ? supportInfo!.explanation
+                    : "Clear any jammed paper from the front tray or rear transport, then run Paper Feed Roller Cleaning if jams recur.",
+                primaryActionTitle: "Send Error Recovery",
+                primaryAction: .recoverError,
+                secondaryActionTitle: "Open Roller Cleaning",
+                secondaryAction: .openMaintenance(.maintenanceActions)
             ))
-        } else if reasonsLower.contains(where: { $0.contains("media-empty") || $0.contains("media-needed") }) {
+        } else if supportInfo?.category == .paperEmpty
+            || reasonsLower.contains(where: { $0.contains("media-empty") || $0.contains("media-needed") }) {
+            let isStopped = telemetry.operationalState == .stopped || supportInfo?.category == .paperEmpty
+            let codeLabel: String
+            if let s = supportInfo, s.category == .paperEmpty {
+                codeLabel = "Support Code \(s.code) · media-empty-error"
+            } else {
+                codeLabel = "media-empty"
+            }
             items.append(PrinterDiagnostic(
                 id: "media-empty",
-                severity: .warning,
+                severity: isStopped ? .critical : .warning,
                 iconName: "tray.fill",
-                title: "Paper Tray Empty or Size Mismatch",
-                code: "media-empty",
-                explanation: "Load plain Letter/A4 paper into the front cassette, or toggle Paper Setting Mismatch Detection in Custom Hardware Settings.",
-                primaryActionTitle: "Custom Hardware Settings",
-                primaryAction: .openMaintenance(.customSettings)
+                title: supportInfo?.category == .paperEmpty ? supportInfo!.title : "Paper Tray Empty or Size Mismatch",
+                code: codeLabel,
+                explanation: supportInfo?.category == .paperEmpty
+                    ? supportInfo!.explanation
+                    : "Load plain Letter/A4 paper into the front cassette, push the tray in firmly, and press OK on the printer.",
+                primaryActionTitle: "Send Error Recovery",
+                primaryAction: .recoverError,
+                secondaryActionTitle: "Custom Hardware Settings",
+                secondaryAction: .openMaintenance(.customSettings)
             ))
+        } else if let info = supportInfo, info.category != .coverOpen {
+            let isInkCode = (info.category == .inkLow || info.category == .inkEmpty)
+            let suppressColorOnly = blackAndWhiteOnlyMode && isInkCode && !(telemetry.blackCartridge?.isLow ?? false)
+            if !suppressColorOnly {
+                items.append(PrinterDiagnostic(
+                    id: "support-\(info.code)",
+                    severity: (info.category == .hardwareError || info.category == .cartridgeError || info.category == .inkEmpty) ? .critical : .warning,
+                    iconName: info.category == .inkEmpty ? "drop.triangle.fill" : "exclamationmark.triangle.fill",
+                    title: info.title,
+                    code: "Canon Support Code \(info.code)",
+                    explanation: info.explanation,
+                    primaryActionTitle: "Send Error Recovery",
+                    primaryAction: .recoverError,
+                    secondaryActionTitle: "Open Maintenance",
+                    secondaryAction: .openMaintenance(.maintenanceActions)
+                ))
+            }
         }
 
         // 5. Low / empty ink cartridges & Canon BJNP DWS code
@@ -2550,38 +2599,63 @@ public final class PrinterStore {
         var suppressedColorInkWarning = false
         for cart in telemetry.cartridges where cart.isLow {
             let model = cart.modelPartNumber ?? cart.slotCode
+            let effHealth = cart.effectiveHealth
             let dwsLabel = (dwsCode != nil && !dwsCode!.isEmpty) ? "Canon DWS:\(dwsCode!)" : "marker-supply-low"
             if cart.isColor {
                 if blackAndWhiteOnlyMode {
                     suppressedColorInkWarning = true
                     continue
                 }
-                let bkOK = (telemetry.blackCartridge?.levelPercent ?? 0) > 15
+                let bkOK = !(telemetry.blackCartridge?.isLow ?? true)
                 let extra = bkOK
                     ? " Black (\(telemetry.blackCartridge?.modelPartNumber ?? "PG-245")) still has \(telemetry.blackCartridge?.levelPercent ?? 0)% — you can switch to Black & White Only Mode and keep printing without replacing Color."
                     : " Both cartridges are low; replace them soon to avoid blank output."
                 items.append(PrinterDiagnostic(
                     id: "ink-\(cart.slotCode)",
-                    severity: .warning,
+                    severity: cart.isCriticallyLow ? .critical : .warning,
                     iconName: "drop.triangle.fill",
-                    title: "\(cart.name) Ink \(cart.health.displayLabel) (\(model) · \(cart.levelPercent)%)",
+                    title: "\(cart.name) Ink \(effHealth.displayLabel) (\(model) · \(cart.levelPercent)%)",
                     code: dwsLabel,
-                    explanation: "This is what triggers the Attention badge and Canon code \(dwsLabel).\(extra)",
+                    explanation: "This triggers the Attention badge and Canon code \(dwsLabel).\(extra)",
                     primaryActionTitle: bkOK ? "Enable B&W Only Mode" : "Open Maintenance",
                     primaryAction: bkOK ? .toggleBlackAndWhiteOnlyMode : .openMaintenance(.maintenanceActions),
                     secondaryActionTitle: bkOK ? "Print Head Maintenance" : nil,
                     secondaryAction: bkOK ? .openMaintenance(.maintenanceActions) : nil
                 ))
             } else {
+                let stepCaveat = cart.levelPercent <= 10
+                    ? " Canon MX490 estimates ink in coarse 10% steps without a physical liquid sensor, so \(model) at \(cart.levelPercent)% may already be nearly dry if prints look faint or blank."
+                    : ""
                 items.append(PrinterDiagnostic(
                     id: "ink-\(cart.slotCode)",
-                    severity: .warning,
+                    severity: cart.isCriticallyLow ? .critical : .warning,
                     iconName: "drop.triangle.fill",
-                    title: "\(cart.name) Ink \(cart.health.displayLabel) (\(model) · \(cart.levelPercent)%)",
-                    code: dwsLabel,
-                    explanation: "Black ink cartridge \(model) is running low. Replace it soon and run a Nozzle Check in Maintenance if text fades.",
+                    title: "\(cart.name) Ink \(effHealth.displayLabel) (\(model) · \(cart.levelPercent)%)",
+                    code: "CIR:BK=\(String(format: "%03d", cart.levelPercent)) · low ≤ \(cart.lowThreshold)%",
+                    explanation: "Black ink cartridge \(model) is below the \(cart.lowThreshold)% low threshold.\(stepCaveat) Replace \(model) soon or run a Nozzle Check in Maintenance to test output.",
                     primaryActionTitle: "Print Head Maintenance",
                     primaryAction: .openMaintenance(.maintenanceActions)
+                ))
+            }
+        }
+
+        // 5b. Recently Aborted Print Job (helps explain jobs that ejected/dropped paper midway)
+        if let latestFinished = telemetry.completedJobs.first, latestFinished.isAborted {
+            let isRecent = latestFinished.completedAgoSeconds.map { $0 < 3600 } ?? true
+            if isRecent {
+                let reason = latestFinished.failureReasonSummary ?? "aborted-by-system"
+                let progress = "\(latestFinished.impressionsCompleted)/\(max(1, latestFinished.impressions)) page\(latestFinished.impressions == 1 ? "" : "s")"
+                items.append(PrinterDiagnostic(
+                    id: "aborted-job-\(latestFinished.id)",
+                    severity: .warning,
+                    iconName: "exclamationmark.circle.fill",
+                    title: "Last Job Aborted: \(latestFinished.name)",
+                    code: "Job #\(latestFinished.id) · \(progress) · \(reason)",
+                    explanation: "The printer aborted this job before finishing all pages (commonly caused by out-of-paper / cassette misfeed code 1003, paper jam, or an empty cartridge).",
+                    primaryActionTitle: "Open Print Studio",
+                    primaryAction: .openPrintMonochrome,
+                    secondaryActionTitle: "Send Error Recovery",
+                    secondaryAction: .recoverError
                 ))
             }
         }
@@ -2603,15 +2677,17 @@ public final class PrinterStore {
         }
 
         // Standalone unknown DWS warning if not explained by ink (or suppressed color ink warning in B&W Only mode)
-        let isColorOnlyInkDWS = suppressedColorInkWarning && (dwsCode == "1499" || dwsCode == "1600" || dwsCode == "1688")
-        if let dws = dwsCode, !dws.isEmpty, !isColorOnlyInkDWS, !items.contains(where: { $0.id.hasPrefix("ink-") }) {
+        let isColorOnlyInkDWS = suppressedColorInkWarning && (dwsCode.map { CanonSupportCodeInfo.isInkWarningCode($0) } ?? false)
+        if let dws = dwsCode, !dws.isEmpty, !isColorOnlyInkDWS,
+           !items.contains(where: { $0.id.hasPrefix("ink-") || $0.id == "support-\(dws)" }) {
+            let info = CanonSupportCodeInfo.describe(dws)
             items.append(PrinterDiagnostic(
                 id: "dws-\(dws)",
                 severity: .warning,
                 iconName: "exclamationmark.triangle.fill",
-                title: "Canon Hardware Warning (\(dws))",
+                title: info.title,
                 code: "BJNP DWS:\(dws)",
-                explanation: Self.describeCanonDWSCode(dws),
+                explanation: info.explanation,
                 primaryActionTitle: "Open Maintenance",
                 primaryAction: .openMaintenance(.maintenanceActions),
                 secondaryActionTitle: "Error Recovery",
@@ -2750,25 +2826,6 @@ public final class PrinterStore {
             Task { await rescanNetwork() }
         case .cancelActiveJob(let jobID):
             Task { await cancelPrintJob(jobID: jobID) }
-        }
-    }
-
-    private static func describeCanonDWSCode(_ code: String) -> String {
-        switch code {
-        case "1499", "1600":
-            return "Ink cartridge is running low. You can keep printing until quality degrades, then replace the cartridge."
-        case "1688":
-            return "Ink has run out. Replace the empty cartridge or hold the Stop button on the printer for 5 seconds to disable ink level detection."
-        case "1000":
-            return "Out of paper in the front cassette. Load paper and press OK on the printer."
-        case "1200":
-            return "Printer cover is open. Close the top cover to resume."
-        case "1300":
-            return "Paper jam inside the feed path. Clear jammed sheets carefully."
-        case "1401", "1403":
-            return "FINE cartridge is not installed properly or cannot be recognized. Reseat the cartridge."
-        default:
-            return "Canon hardware warning code \(code) reported via BJNP BSCCe telemetry."
         }
     }
 

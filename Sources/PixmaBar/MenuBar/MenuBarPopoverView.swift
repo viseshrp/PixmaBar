@@ -56,6 +56,32 @@ public struct MenuBarPopoverView: View {
 
                     if showInlineDiagnostics {
                         inlineDiagnosticsCard
+                    } else if let alertCode = store.telemetry.bjnpStatus?.activeSupportCode {
+                        let info = CanonSupportCodeInfo.describe(alertCode)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                showInlineDiagnostics = true
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(PixmaTheme.dangerRed)
+                                Text(info.title)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                Spacer(minLength: 4)
+                                Text("Details")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(PixmaTheme.dangerRed)
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(PixmaTheme.dangerRed.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(PixmaTheme.dangerRed.opacity(0.32), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
                     }
                     inkCard
                     quickActionsRow
@@ -234,16 +260,21 @@ public struct MenuBarPopoverView: View {
                         .fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: 4)
                     Group {
-                        if let lan = store.ruiSnapshot?.lan, !lan.ssid.isEmpty {
+                        if let code = store.telemetry.bjnpStatus?.activeSupportCode {
+                            Text("Code \(code) · Up \(store.telemetry.formattedUptime)")
+                                .foregroundStyle(PixmaTheme.dangerRed)
+                        } else if let lan = store.ruiSnapshot?.lan, !lan.ssid.isEmpty {
                             Text("Wi-Fi \(lan.signalStrength)% · Up \(store.telemetry.formattedUptime)")
+                                .foregroundStyle(.secondary)
                         } else if let bjnp = store.telemetry.bjnpStatus {
                             Text("Cover \(bjnp.coverState ?? "Closed") · Up \(store.telemetry.formattedUptime)")
+                                .foregroundStyle(.secondary)
                         } else {
                             Text("Up \(store.telemetry.formattedUptime)")
+                                .foregroundStyle(.secondary)
                         }
                     }
                     .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .minimumScaleFactor(0.9)
@@ -385,10 +416,16 @@ public struct MenuBarPopoverView: View {
                         .padding(.vertical, 2)
                 } else {
                     ForEach(combined) { job in
+                        let jobIcon: String = job.isActive
+                            ? "circle.dotted.circle"
+                            : (job.isAborted ? "exclamationmark.circle.fill" : (job.isCanceled ? "xmark.circle.fill" : "checkmark.circle.fill"))
+                        let jobTint: Color = job.isActive
+                            ? Color.accentColor
+                            : (job.isAborted ? PixmaTheme.dangerRed : (job.isCanceled ? PixmaTheme.warnAmber : PixmaTheme.okGreen))
                         HStack(spacing: 7) {
-                            Image(systemName: job.isActive ? "circle.dotted.circle" : "checkmark.circle.fill")
+                            Image(systemName: jobIcon)
                                 .font(.system(size: 11))
-                                .foregroundStyle(job.isActive ? Color.accentColor : PixmaTheme.okGreen)
+                                .foregroundStyle(jobTint)
                             Text(job.name)
                                 .font(.system(size: 11.5, weight: .medium))
                                 .lineLimit(1)
@@ -403,13 +440,20 @@ public struct MenuBarPopoverView: View {
                                 .fixedSize(horizontal: true, vertical: false)
                                 .layoutPriority(1)
                             } else {
-                                Text(formatRelativeAge(seconds: job.completedAgoSeconds))
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .layoutPriority(1)
+                                HStack(spacing: 5) {
+                                    if job.isAborted || job.isCanceled {
+                                        Text(job.stateDisplayName)
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .foregroundStyle(jobTint)
+                                    }
+                                    Text(formatRelativeAge(seconds: job.completedAgoSeconds))
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                }
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(1)
                             }
                         }
                     }

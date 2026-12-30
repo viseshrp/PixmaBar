@@ -38,9 +38,19 @@ struct PixmaBarCLI {
                 var tel = ipp.parsePrinterSnapshot(from: try await ippResp)
                 if let b = await bjnpSnap {
                     tel.bjnpStatus = b
-                    // Enrich cartridges with physical part numbers (CL-246, PG-245) & BJNP health
+                    // Enrich IPP cartridges with physical part numbers (CL-246, PG-245) & normalized health
                     if !b.cartridges.isEmpty {
-                        tel.cartridges = b.cartridges
+                        var enriched: [InkCartridge] = []
+                        for bCart in b.cartridges {
+                            var c = bCart
+                            if let ippMatch = tel.cartridges.first(where: { $0.slotCode == bCart.slotCode }) {
+                                c.hexColors = ippMatch.hexColors
+                                c.lowThreshold = ippMatch.lowThreshold
+                            }
+                            c.health = c.effectiveHealth
+                            enriched.append(c)
+                        }
+                        tel.cartridges = enriched
                     }
                 }
                 tel.scannerCapabilities = await scanCaps
@@ -50,12 +60,14 @@ struct PixmaBarCLI {
                 print("=== PixmaBar Live Status (\(printer.preferredAddress)) ===")
                 print("Model:      \(printer.model) (FW \(tel.firmwareVersion))")
                 print("State:      \(tel.operationalState.rawValue) | Accepting Jobs: \(tel.isAcceptingJobs) | Uptime: \(tel.formattedUptime)")
-                if let dws = tel.bjnpStatus?.warningCode {
-                    print("BJNP Info:  Status=\(tel.bjnpStatus?.status ?? "?") Detail=\(tel.bjnpStatus?.statusDetail ?? "") Warning=DWS:\(dws) Cover=\(tel.bjnpStatus?.coverState ?? "?")")
+                if let bjnp = tel.bjnpStatus {
+                    let supportStr = bjnp.activeSupportCode.map { " SupportCode=\($0) (\(CanonSupportCodeInfo.describe($0).title))" } ?? ""
+                    let dwsStr = bjnp.warningCode.map { " Warning=DWS:\($0)" } ?? ""
+                    print("BJNP Info:  Status=\(bjnp.status) Detail=\(bjnp.statusDetail)\(dwsStr)\(supportStr) Cover=\(bjnp.coverState ?? "?")")
                 }
                 print("Cartridges:")
                 for c in tel.cartridges {
-                    print("  • \(c.name) [\(c.modelPartNumber ?? c.slotCode)]: \(c.levelPercent)% (\(c.health.displayLabel))")
+                    print("  • \(c.name) [\(c.modelPartNumber ?? c.slotCode)]: \(c.levelPercent)% (\(c.effectiveHealth.displayLabel))")
                 }
                 if let sc = tel.scannerCapabilities {
                     print("Scanner WS: \(sc.scannerName) — \(sc.state) (Platen \(sc.platenResolutions) DPI, ADF \(sc.adfResolutions) DPI)")
@@ -68,7 +80,8 @@ struct PixmaBarCLI {
                 }
                 print("Recent Jobs (\(tel.completedJobs.count)):")
                 for j in tel.completedJobs {
-                    print("  #\(j.id) \(j.name) — \(j.stateDisplayName) (\(j.impressionsCompleted) imp, \(j.colorMode ?? "?"))")
+                    let reason = j.failureReasonSummary.map { ", \($0)" } ?? ""
+                    print("  #\(j.id) \(j.name) — \(j.stateDisplayName) (\(j.impressionsCompleted)/\(max(1, j.impressions)) imp, \(j.colorMode ?? "?")\(reason))")
                 }
 
             case "validate":

@@ -315,7 +315,37 @@ public struct OverviewView: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    if store.blackAndWhiteOnlyMode {
+                    if let supportCode = store.telemetry.bjnpStatus?.activeSupportCode {
+                        Button {
+                            showInkWarningPopover.toggle()
+                        } label: {
+                            StatusPill(title: "Code \(supportCode)", color: PixmaTheme.dangerRed, interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to inspect Canon support code \(supportCode)")
+                        .popover(isPresented: $showInkWarningPopover, arrowEdge: .bottom) {
+                            DiagnosticsPopoverView(store: store) {
+                                showInkWarningPopover = false
+                            }
+                        }
+                    } else if let bk = store.telemetry.blackCartridge, bk.isLow {
+                        Button {
+                            showInkWarningPopover.toggle()
+                        } label: {
+                            StatusPill(
+                                title: "Black \(bk.effectiveHealth.displayLabel)",
+                                color: bk.isCriticallyLow ? PixmaTheme.dangerRed : PixmaTheme.warnAmber,
+                                interactive: true
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to inspect Black ink warning")
+                        .popover(isPresented: $showInkWarningPopover, arrowEdge: .bottom) {
+                            DiagnosticsPopoverView(store: store, filterPrefix: "ink-") {
+                                showInkWarningPopover = false
+                            }
+                        }
+                    } else if store.blackAndWhiteOnlyMode {
                         StatusPill(title: "B&W Only", color: PixmaTheme.okGreen)
                     } else if let dws = store.telemetry.bjnpStatus?.warningCode, !dws.isEmpty {
                         Button {
@@ -378,6 +408,9 @@ public struct OverviewView: View {
                     metricChip(label: "Mono Speed", value: "\(store.telemetry.pagesPerMinute) ppm")
                     metricChip(label: "Color Speed", value: "\(store.telemetry.pagesPerMinuteColor) ppm")
                     metricChip(label: "Cover", value: store.telemetry.bjnpStatus?.coverState ?? "Closed")
+                    if let supportCode = store.telemetry.bjnpStatus?.activeSupportCode {
+                        metricChip(label: "Alert Code", value: supportCode, tint: PixmaTheme.dangerRed)
+                    }
                 }
             }
         }
@@ -451,9 +484,15 @@ public struct OverviewView: View {
                 } else {
                     VStack(spacing: 0) {
                         ForEach(Array(allJobs.enumerated()), id: \.element.id) { idx, job in
+                            let jobIcon: String = job.isActive
+                                ? "printer.dotmatrix.filled.and.paper"
+                                : (job.isAborted ? "exclamationmark.circle.fill" : (job.isCanceled ? "xmark.circle.fill" : "checkmark.circle.fill"))
+                            let jobColor: Color = job.isActive
+                                ? Color.accentColor
+                                : (job.isAborted ? PixmaTheme.dangerRed : (job.isCanceled ? PixmaTheme.warnAmber : PixmaTheme.okGreen))
                             HStack(spacing: 12) {
-                                Image(systemName: job.isActive ? "printer.dotmatrix.filled.and.paper" : "checkmark.circle.fill")
-                                    .foregroundStyle(job.isActive ? Color.accentColor : PixmaTheme.okGreen)
+                                Image(systemName: jobIcon)
+                                    .foregroundStyle(jobColor)
                                     .frame(width: 18)
 
                                 VStack(alignment: .leading, spacing: 2) {
@@ -463,7 +502,7 @@ public struct OverviewView: View {
                                         .truncationMode(.middle)
                                     Text(jobSummaryLine(job))
                                         .font(.system(size: 11))
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(job.isAborted ? PixmaTheme.dangerRed : .secondary)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                 }
@@ -480,8 +519,8 @@ public struct OverviewView: View {
                                 } else {
                                     VStack(alignment: .trailing, spacing: 2) {
                                         Text(job.stateDisplayName)
-                                            .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundStyle(.secondary)
+                                            .font(.system(size: 11.5, weight: job.isAborted ? .semibold : .medium))
+                                            .foregroundStyle(job.isAborted ? PixmaTheme.dangerRed : (job.isCanceled ? PixmaTheme.warnAmber : .secondary))
                                             .lineLimit(1)
                                         Text(formatRelativeAge(seconds: job.completedAgoSeconds))
                                             .font(.system(size: 10.5))
@@ -508,6 +547,9 @@ public struct OverviewView: View {
             "#\(job.id)",
             "\(job.impressionsCompleted)/\(max(1, job.impressions)) page\(job.impressions == 1 ? "" : "s")",
         ]
+        if let reason = job.failureReasonSummary, job.isAborted || job.isCanceled {
+            parts.append(reason)
+        }
         if let mode = job.colorMode, !mode.isEmpty {
             parts.append(mode)
         }
@@ -517,7 +559,7 @@ public struct OverviewView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func metricChip(label: String, value: String) -> some View {
+    private func metricChip(label: String, value: String, tint: Color? = nil) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
                 .font(.system(size: 10, weight: .medium))
@@ -525,6 +567,7 @@ public struct OverviewView: View {
                 .lineLimit(1)
             Text(value)
                 .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                .foregroundStyle(tint ?? .primary)
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)

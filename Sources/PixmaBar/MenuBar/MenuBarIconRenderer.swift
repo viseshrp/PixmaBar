@@ -13,9 +13,12 @@ public enum MenuBarIconRenderer {
         hasAttentionWarning: Bool? = nil
     ) -> NSImage {
         let isOffline = telemetry.operationalState == .offline
-        let isPrinting = telemetry.operationalState == .processing || !telemetry.activeJobs.isEmpty
+        let isStopped = telemetry.operationalState == .stopped || (telemetry.bjnpStatus?.activeSupportCode != nil && telemetry.operationalState != .idle)
+        let isPrinting = !isStopped && (telemetry.operationalState == .processing || !telemetry.activeJobs.isEmpty)
         let colorLevel = telemetry.colorCartridge?.levelPercent ?? 0
-        let blackLevel = telemetry.blackCartridge?.levelPercent ?? 0
+        let blackCart = telemetry.blackCartridge
+        let blackLevel = blackCart?.levelPercent ?? 0
+        let isBlackLow = blackCart?.isLow ?? (blackLevel <= 15)
         let hasLowWarning = (hasAttentionWarning ?? telemetry.hasAttentionWarning) && !isOffline
 
         if style == .iconOnly {
@@ -73,14 +76,14 @@ public enum MenuBarIconRenderer {
                 NSBezierPath(roundedRect: singleBarRect, xRadius: 2.5, yRadius: 2.5).fill()
 
                 if !isOffline && blackLevel > 0 {
-                    let fillW = max(3.5, barW * CGFloat(blackLevel) / 100.0)
+                    let fillW = max(1.8, barW * CGFloat(blackLevel) / 100.0)
                     let fillRect = CGRect(x: barX, y: (height - barH) / 2.0, width: fillW, height: barH)
-                    inkForeground.setFill()
+                    (isBlackLow ? NSColor.systemOrange : inkForeground).setFill()
                     NSBezierPath(roundedRect: fillRect, xRadius: 2.5, yRadius: 2.5).fill()
                 } else if !isOffline && blackLevel == 0 {
-                    NSColor.systemRed.withAlphaComponent(0.75).setStroke()
+                    NSColor.systemRed.withAlphaComponent(0.85).setStroke()
                     let outline = NSBezierPath(roundedRect: singleBarRect.insetBy(dx: 0.4, dy: 0.4), xRadius: 2.2, yRadius: 2.2)
-                    outline.lineWidth = 0.8
+                    outline.lineWidth = 0.9
                     outline.stroke()
                 }
             } else {
@@ -121,15 +124,23 @@ public enum MenuBarIconRenderer {
                 NSBezierPath(roundedRect: botBarRect, xRadius: 2.0, yRadius: 2.0).fill()
 
                 if !isOffline && blackLevel > 0 {
-                    let fillW = max(3.0, barW * CGFloat(blackLevel) / 100.0)
+                    let fillW = max(1.8, barW * CGFloat(blackLevel) / 100.0)
                     let fillRect = CGRect(x: barX, y: 3.4, width: fillW, height: barH)
-                    inkForeground.setFill()
+                    (isBlackLow ? NSColor.systemOrange : inkForeground).setFill()
                     NSBezierPath(roundedRect: fillRect, xRadius: 2.0, yRadius: 2.0).fill()
+                } else if !isOffline && blackLevel == 0 {
+                    NSColor.systemRed.withAlphaComponent(0.85).setStroke()
+                    let outline = NSBezierPath(roundedRect: botBarRect.insetBy(dx: 0.4, dy: 0.4), xRadius: 1.8, yRadius: 1.8)
+                    outline.lineWidth = 0.9
+                    outline.stroke()
                 }
             }
 
-            // 3. Optional subtle badge dot (green if printing, amber if attention)
-            if isPrinting {
+            // 3. Optional subtle badge dot (red if stopped/error, green if printing, amber if attention)
+            if isStopped && !isOffline {
+                NSColor.systemRed.setFill()
+                NSBezierPath(ovalIn: NSRect(x: 11.5, y: 12.5, width: 4.5, height: 4.5)).fill()
+            } else if isPrinting {
                 NSColor.systemGreen.setFill()
                 NSBezierPath(ovalIn: NSRect(x: 11.5, y: 12.5, width: 4.5, height: 4.5)).fill()
             } else if hasLowWarning {
