@@ -39,6 +39,14 @@ public enum ScanExportScale: Int, CaseIterable, Identifiable, Sendable, Codable 
     }
 }
 
+public enum ScanExportMode: String, CaseIterable, Identifiable, Sendable, Codable {
+    case combined = "Combined"
+    case separateFiles = "Separate"
+    case currentPageOnly = "Current Page"
+
+    public var id: String { rawValue }
+}
+
 /// CoreImage + Vision + PDFKit post-processing pipeline for WSD-scanned EXIF/JPEG pages.
 /// Since Canon MX490 WSD Scan hardware outputs fixed RGB24 EXIF/JPEG, this processor performs:
 /// - Genius Scan-style local adaptive illumination normalization (shadow removal + pure-white paper)
@@ -525,6 +533,30 @@ public enum ScanImageProcessor {
         ctx.setShouldAntialias(true)
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
         return ctx.makeImage()
+    }
+
+    /// Resolves target pages and stitch behavior from a user-selected `ScanExportMode`
+    /// so local saves and Google Drive uploads share identical individual & combined export logic.
+    public static func resolveExportTarget(
+        allPages: [ScannedPage],
+        selectedPageID: UUID?,
+        mode: ScanExportMode
+    ) -> (pages: [ScannedPage], stitchAsSingleDocument: Bool) {
+        guard !allPages.isEmpty else { return ([], true) }
+        if allPages.count == 1 {
+            return (allPages, true)
+        }
+        switch mode {
+        case .combined:
+            return (allPages, true)
+        case .separateFiles:
+            return (allPages, false)
+        case .currentPageOnly:
+            if let id = selectedPageID, let active = allPages.first(where: { $0.id == id }) {
+                return ([active], true)
+            }
+            return ([allPages[allPages.count - 1]], true)
+        }
     }
 
     /// Resolves an array of scanned pages for export, optionally applying every page's live canvas zoom & pan.

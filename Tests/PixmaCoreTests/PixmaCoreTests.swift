@@ -1175,6 +1175,20 @@ struct ScanImageProcessorTests {
             #expect(p0.width > p0.height) // Page 1: rotated 90° + zoomed 200% (150x100 landscape)
             #expect(p1.height > p1.width) // Page 2: portrait 200x300 with 50% white margins
         }
+
+        // 3. ScanExportMode target resolution cleanly switches between Combined, Separate, and Current Page
+        let combined = ScanImageProcessor.resolveExportTarget(allPages: pages, selectedPageID: page1.id, mode: .combined)
+        #expect(combined.pages.count == 2)
+        #expect(combined.stitchAsSingleDocument == true)
+
+        let separate = ScanImageProcessor.resolveExportTarget(allPages: pages, selectedPageID: page1.id, mode: .separateFiles)
+        #expect(separate.pages.count == 2)
+        #expect(separate.stitchAsSingleDocument == false)
+
+        let currentOnly = ScanImageProcessor.resolveExportTarget(allPages: pages, selectedPageID: page2.id, mode: .currentPageOnly)
+        #expect(currentOnly.pages.count == 1)
+        #expect(currentOnly.pages[0].id == page2.id)
+        #expect(currentOnly.stitchAsSingleDocument == true)
     }
 }
 

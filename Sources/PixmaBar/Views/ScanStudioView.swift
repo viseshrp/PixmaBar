@@ -17,8 +17,9 @@ public struct ScanStudioView: View {
 
     @Bindable public var store: PrinterStore
     @AppStorage("pixmabar.scanExportFormat") private var exportFormatRaw: String = ScanExportFormat.pdf.rawValue
-    @AppStorage("pixmabar.scanStitchSingleDoc") private var stitchAsSingleDocument: Bool = true
+    @AppStorage("pixmabar.scanExportMode") private var exportModeRaw: String = ScanExportMode.combined.rawValue
     @AppStorage("pixmabar.scanExportScale") private var exportScaleRaw: Int = ScanExportScale.percent100.rawValue
+    @AppStorage("pixmabar.scanApplyLiveZoom") private var applyLiveZoomOnExport: Bool = true
     @State private var inspectorTab: ScanInspectorTab = .scan
     @State private var exportBanner: String?
     @State private var showGoogleDriveSheet: Bool = false
@@ -41,6 +42,17 @@ public struct ScanStudioView: View {
         )
     }
 
+    private var exportMode: ScanExportMode {
+        ScanExportMode(rawValue: exportModeRaw) ?? .combined
+    }
+
+    private var exportModeBinding: Binding<ScanExportMode> {
+        Binding(
+            get: { ScanExportMode(rawValue: exportModeRaw) ?? .combined },
+            set: { exportModeRaw = $0.rawValue }
+        )
+    }
+
     private var exportScale: ScanExportScale {
         ScanExportScale(rawValue: exportScaleRaw) ?? .percent100
     }
@@ -49,6 +61,14 @@ public struct ScanStudioView: View {
         Binding(
             get: { ScanExportScale(rawValue: exportScaleRaw) ?? .percent100 },
             set: { exportScaleRaw = $0.rawValue }
+        )
+    }
+
+    private var resolvedExportTarget: (pages: [ScannedPage], stitchAsSingleDocument: Bool) {
+        ScanImageProcessor.resolveExportTarget(
+            allPages: store.scannedPages,
+            selectedPageID: selectedPage?.id,
+            mode: exportMode
         )
     }
 
@@ -130,9 +150,11 @@ public struct ScanStudioView: View {
         .sheet(isPresented: $showGoogleDriveSheet) {
             GoogleDriveUploadSheet(
                 store: store,
+                selectedPageID: selectedPage?.id,
+                exportMode: exportModeBinding,
                 exportFormat: exportFormatBinding,
                 exportScale: exportScaleBinding,
-                stitchAsSingleDocument: $stitchAsSingleDocument,
+                applyLiveZoom: $applyLiveZoomOnExport,
                 onUploaded: { summary in
                     exportBanner = summary
                 }
@@ -818,14 +840,15 @@ public struct ScanStudioView: View {
         } label: { Label("Copy", systemImage: "doc.on.doc") }
 
         Button {
-            if store.scannedPages.count > 1 && stitchAsSingleDocument {
-                store.sendScannedPagesToPrintStudio(store.scannedPages, applyLiveZoom: true)
+            let target = resolvedExportTarget
+            if target.pages.count > 1 {
+                store.sendScannedPagesToPrintStudio(target.pages, applyLiveZoom: applyLiveZoomOnExport)
             } else {
-                store.sendScannedPageToPrintStudio(page)
+                store.sendScannedPageToPrintStudio(target.pages.first ?? page)
             }
         } label: { Label("Print", systemImage: "printer") }
-            .help(store.scannedPages.count > 1 && stitchAsSingleDocument
-                ? "Send all \(store.scannedPages.count) stitched pages (with all edits & zooms) to Print Studio"
+            .help(resolvedExportTarget.pages.count > 1
+                ? "Send all \(resolvedExportTarget.pages.count) pages (with all edits & zooms) to Print Studio"
                 : "Send Page \(page.pageNumber) to Print Studio")
 
         Button {
@@ -1450,18 +1473,50 @@ public struct ScanStudioView: View {
         }
     }
 
-    // MARK: Tab 3 — Export (Combined Multi-Page Export & Stitching)
+    // MARK: Tab 3 — Export (Unified Settings for Local Mac Save & Google Drive)
 
     @ViewBuilder
     private var exportTabContent: some View {
         if !store.scannedPages.isEmpty {
+            let target = resolvedExportTarget
+            let targetZoomed = target.pages.filter(\.viewportState.isZoomed)
+
             VStack(alignment: .leading, spacing: 12) {
+                // Card 1: Shared Export Options (apply identically to Mac Save & Google Drive)
                 GlassCard(padding: 14) {
                     VStack(alignment: .leading, spacing: 11) {
-                        Text("DOCUMENT EXPORT (\(store.scannedPages.count) PAGE\(store.scannedPages.count == 1 ? "" : "S"))")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .tracking(0.7)
-                            .foregroundStyle(.secondary)
+                        HStack {
+                            Text("EXPORT OPTIONS")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .tracking(0.7)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("Mac & Drive")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                        }
+
+                        if store.scannedPages.count > 1 {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Pages")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                Picker("Pages", selection: exportModeBinding) {
+                                    Text("Combined").tag(ScanExportMode.combined)
+                                    Text("Separate").tag(ScanExportMode.separateFiles)
+                                    Text(selectedPage.map { "Page \($0.pageNumber)" } ?? "Current").tag(ScanExportMode.currentPageOnly)
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+
+                                Text(exportModeDescription)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            Divider()
+                        }
 
                         LabeledControl("Format") {
                             Picker("Format", selection: exportFormatBinding) {
@@ -1479,65 +1534,63 @@ public struct ScanStudioView: View {
                             }
                         }
 
+                        if !targetZoomed.isEmpty {
+                            Divider()
+                            let list = targetZoomed.prefix(3).map { "P\($0.pageNumber): \($0.viewportState.zoomPercent)%" }.joined(separator: ", ")
+                            let more = targetZoomed.count > 3 ? ", …" : ""
+                            Toggle(isOn: $applyLiveZoomOnExport) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("Include Zoomed Framing")
+                                        .font(.system(size: 12, weight: .medium))
+                                    Text(list + more)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                        }
+
                         let outputDesc = ScanImageProcessor.estimatedOutputDescription(
-                            for: store.scannedPages,
+                            for: target.pages,
                             format: exportFormat,
-                            stitchAsSingleDocument: stitchAsSingleDocument,
+                            stitchAsSingleDocument: target.stitchAsSingleDocument,
                             outputScale: exportScale.factor,
-                            applyLiveZoom: true
+                            applyLiveZoom: applyLiveZoomOnExport
                         )
                         if !outputDesc.isEmpty {
-                            let suffix = exportScale == .percent100 ? "" : " · resized file"
+                            let suffix = exportScale == .percent100 ? "" : " · resized"
                             Text("Output: \(outputDesc)\(suffix)")
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-
-                        Divider()
-
-                        Toggle(isOn: $stitchAsSingleDocument) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("Stitch Pages as One Document")
-                                    .font(.system(size: 12, weight: .medium))
-                                Text(stitchModeDescription)
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
                     }
                 }
 
-                // Direct Save to Google Drive Card
+                // Card 2: Destination (Save to Mac or Save to Google Drive with identical options)
                 GlassCard(padding: 14) {
-                    VStack(alignment: .leading, spacing: 9) {
+                    VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Label("GOOGLE DRIVE", systemImage: "icloud.and.arrow.up")
+                            Text("SAVE DESTINATION")
                                 .font(.system(size: 10.5, weight: .bold))
                                 .tracking(0.7)
                                 .foregroundStyle(.secondary)
                             Spacer()
                             StatusPill(
-                                title: store.googleDriveSignedIn ? "Connected" : (store.googleDriveClientConfigured ? "Sign In" : "Setup"),
+                                title: store.googleDriveSignedIn ? "Drive Ready" : (store.googleDriveClientConfigured ? "Drive Sign-In" : "Drive Setup"),
                                 color: store.googleDriveSignedIn ? PixmaTheme.okGreen : (store.googleDriveClientConfigured ? PixmaTheme.warnAmber : .secondary)
                             )
                         }
 
-                        if store.googleDriveSignedIn {
-                            Text("\(store.googleDriveAccountEmail ?? "Signed in") · \(store.selectedGoogleDriveFolderName)")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        } else {
-                            Text("Upload stitched PDFs or images directly to your Google Drive.")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                        Button {
+                            saveScannedDocument()
+                        } label: {
+                            Label("Save to Mac… (⌘S)", systemImage: "square.and.arrow.down")
+                                .frame(maxWidth: .infinity)
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
 
                         Button {
                             showGoogleDriveSheet = true
@@ -1550,14 +1603,22 @@ public struct ScanStudioView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.regular)
+
+                        if store.googleDriveSignedIn {
+                            Text("Drive folder: \(store.selectedGoogleDriveFolderName) (\(store.googleDriveAccountEmail ?? "Connected"))")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                     }
                 }
 
-                // Per-Page Breakdown of Everything Combined in Export
+                // Card 3: Per-Page Breakdown of Included Pages & Settings
                 GlassCard(padding: 14) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("INCLUDED PAGES")
+                            Text("PAGES (\(target.pages.count) OF \(store.scannedPages.count) INCLUDED)")
                                 .font(.system(size: 10.5, weight: .bold))
                                 .tracking(0.7)
                                 .foregroundStyle(.secondary)
@@ -1571,8 +1632,10 @@ public struct ScanStudioView: View {
                             }
                         }
 
+                        let includedIDs = Set(target.pages.map(\.id))
                         ForEach(store.scannedPages) { page in
                             let isCurrent = page.id == selectedPage?.id
+                            let isIncluded = includedIDs.contains(page.id)
                             Button {
                                 store.selectedScannedPageID = page.id
                                 inspectorTab = .page
@@ -1580,19 +1643,26 @@ public struct ScanStudioView: View {
                                 HStack(spacing: 8) {
                                     Text("P\(page.pageNumber)")
                                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(isCurrent ? .white : Color.accentColor)
+                                        .foregroundStyle(isCurrent ? .white : (isIncluded ? Color.accentColor : .secondary))
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .background(
-                                            isCurrent ? Color.accentColor : Color.accentColor.opacity(0.14),
+                                            isCurrent ? Color.accentColor : (isIncluded ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06)),
                                             in: Capsule()
                                         )
 
-                                    Text(Self.pageDetailTags(for: page))
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.leading)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(Self.pageDetailTags(for: page))
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(isIncluded ? .primary : .secondary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                        if !isIncluded {
+                                            Text("Not included (Current Page mode)")
+                                                .font(.system(size: 9.5))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                    }
 
                                     Spacer(minLength: 4)
 
@@ -1602,6 +1672,7 @@ public struct ScanStudioView: View {
                                 }
                                 .padding(.vertical, 5)
                                 .padding(.horizontal, 7)
+                                .opacity(isIncluded ? 1.0 : 0.6)
                                 .background(
                                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                                         .fill(isCurrent ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03))
@@ -1634,7 +1705,7 @@ public struct ScanStudioView: View {
                         .foregroundStyle(.secondary)
                     Text("Nothing to Export Yet")
                         .font(.system(size: 13, weight: .semibold))
-                    Text("Scan or import pages first to configure PDF/image format, Output Size, and multi-page stitching.")
+                    Text("Scan or import pages first to configure format, Output Size, combining/stitching, and saving to Mac or Google Drive.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -1863,16 +1934,19 @@ public struct ScanStudioView: View {
         }
     }
 
-    private var stitchModeDescription: String {
-        if exportFormat == .pdf {
-            return stitchAsSingleDocument
-                ? "Combines all scanned pages into one multi-page PDF."
-                : "Saves each page as its own numbered PDF file."
-        } else {
-            let ext = exportFormat.fileExtension.uppercased()
-            return stitchAsSingleDocument
-                ? "Stitches all pages vertically into one continuous \(ext) image."
-                : "Saves each page as a separate numbered \(ext) file."
+    private var exportModeDescription: String {
+        let count = store.scannedPages.count
+        let ext = exportFormat.fileExtension.uppercased()
+        switch exportMode {
+        case .combined:
+            return exportFormat == .pdf
+                ? "Stitches all \(count) pages into 1 multi-page PDF."
+                : "Stitches all \(count) pages vertically into 1 continuous \(ext) image."
+        case .separateFiles:
+            return "Exports \(count) individual numbered \(ext) files (one per page)."
+        case .currentPageOnly:
+            let pNum = selectedPage?.pageNumber ?? count
+            return "Exports only Page \(pNum) as a single \(ext) file."
         }
     }
 
@@ -1914,46 +1988,68 @@ public struct ScanStudioView: View {
         formatter.dateFormat = "yyyy-MM-dd_HHmm"
         let currentFmt = exportFormat
         let currentScale = exportScale
+        let currentMode = exportMode
+        let currentPageNum = selectedPage?.pageNumber ?? store.scannedPages.count
         panel.nameFieldStringValue = "Canon_MX490_Scan_\(formatter.string(from: Date())).\(currentFmt.fileExtension)"
         panel.allowedContentTypes = [Self.utType(for: currentFmt)]
         panel.canCreateDirectories = true
 
-        let activeZoomed = store.scannedPages.filter(\.viewportState.isZoomed)
-        let zoomContext: SaveExportAccessoryController.MultiPageZoomContext? = {
-            guard !isCropping, !activeZoomed.isEmpty else { return nil }
-            let entries = activeZoomed.map {
-                SaveExportAccessoryController.MultiPageZoomContext.PageZoomEntry(
-                    pageNumber: $0.pageNumber,
-                    zoomPercent: $0.viewportState.zoomPercent,
-                    isZoomedOut: $0.viewportState.zoomScale < 1.0
-                )
-            }
-            // Checked by default so joint exports & stitched documents automatically combine all page zooms
-            return .init(entries: entries, initiallyEnabled: true)
-        }()
-        var applyAllZooms = zoomContext?.initiallyEnabled ?? false
+        let hasZoomAny = !isCropping && store.scannedPages.contains(where: \.viewportState.isZoomed)
 
         let accessory = SaveExportAccessoryController(
             panel: panel,
             pageCount: store.scannedPages.count,
+            selectedPageNumber: currentPageNum,
+            initialMode: currentMode,
             initialFormat: currentFmt,
             initialScale: currentScale,
-            initialStitch: stitchAsSingleDocument,
-            zoomContext: zoomContext,
-            estimateDimensions: { fmt, stitch, scale, applyZoom in
-                ScanImageProcessor.estimatedOutputDescription(
-                    for: store.scannedPages,
+            showZoomCheckbox: hasZoomAny,
+            initialApplyZoom: applyLiveZoomOnExport,
+            zoomCheckboxTitle: { mode in
+                let target = ScanImageProcessor.resolveExportTarget(
+                    allPages: store.scannedPages,
+                    selectedPageID: selectedPage?.id,
+                    mode: mode
+                )
+                let zoomed = target.pages.filter(\.viewportState.isZoomed)
+                guard !zoomed.isEmpty else { return "Include zoomed framing (none on selected page)" }
+                if zoomed.count == 1, let only = zoomed.first {
+                    let hint = only.viewportState.zoomScale < 1.0 ? "shrunk on white page" : "close-up framing"
+                    return target.pages.count > 1
+                        ? "Apply Page \(only.pageNumber) zoom (\(only.viewportState.zoomPercent)% — \(hint)) to export"
+                        : "Save zoomed view (\(only.viewportState.zoomPercent)% — \(hint))"
+                }
+                let list = zoomed.prefix(3).map { "P\($0.pageNumber): \($0.viewportState.zoomPercent)%" }.joined(separator: ", ")
+                let more = zoomed.count > 3 ? ", …" : ""
+                return "Apply zoomed framing for all \(zoomed.count) zoomed pages (\(list)\(more))"
+            },
+            estimateDimensions: { mode, fmt, scale, applyZoom in
+                let target = ScanImageProcessor.resolveExportTarget(
+                    allPages: store.scannedPages,
+                    selectedPageID: selectedPage?.id,
+                    mode: mode
+                )
+                return ScanImageProcessor.estimatedOutputDescription(
+                    for: target.pages,
                     format: fmt,
-                    stitchAsSingleDocument: stitch,
+                    stitchAsSingleDocument: target.stitchAsSingleDocument,
                     outputScale: scale.factor,
                     applyLiveZoom: applyZoom
                 )
             },
-            summarizeCombinedSettings: { applyZoom in
-                ScanImageProcessor.combinedSettingsSummary(
-                    for: store.scannedPages,
+            summarizeCombinedSettings: { mode, applyZoom in
+                let target = ScanImageProcessor.resolveExportTarget(
+                    allPages: store.scannedPages,
+                    selectedPageID: selectedPage?.id,
+                    mode: mode
+                )
+                return ScanImageProcessor.combinedSettingsSummary(
+                    for: target.pages,
                     includeLiveZoom: applyZoom
                 )
+            },
+            onModeChanged: { newMode in
+                exportModeRaw = newMode.rawValue
             },
             onFormatChanged: { newFmt in
                 exportFormatRaw = newFmt.rawValue
@@ -1961,11 +2057,8 @@ public struct ScanStudioView: View {
             onScaleChanged: { newScale in
                 exportScaleRaw = newScale.rawValue
             },
-            onStitchChanged: { newStitch in
-                stitchAsSingleDocument = newStitch
-            },
             onZoomViewChanged: { enabled in
-                applyAllZooms = enabled
+                applyLiveZoomOnExport = enabled
             }
         )
         panel.accessoryView = accessory.view
@@ -1976,30 +2069,31 @@ public struct ScanStudioView: View {
         if response == .OK, let url = panel.url {
             let chosenFormat = exportFormat
             let chosenScale = exportScale
-            let chosenStitch = stitchAsSingleDocument
-            let pagesSnapshot = store.scannedPages
+            let target = resolvedExportTarget
+            let useZoom = applyLiveZoomOnExport
             do {
                 try ScanImageProcessor.exportPages(
-                    pagesSnapshot,
+                    target.pages,
                     format: chosenFormat,
-                    stitchAsSingleDocument: chosenStitch,
+                    stitchAsSingleDocument: target.stitchAsSingleDocument,
                     outputScale: chosenScale.factor,
-                    applyLiveZoom: applyAllZooms,
+                    applyLiveZoom: useZoom,
                     to: url
                 )
-                let n = pagesSnapshot.count
+                let n = target.pages.count
+                let zoomedIncluded = target.pages.filter(\.viewportState.isZoomed)
                 var details: [String] = []
                 if chosenScale != .percent100 { details.append("\(chosenScale.rawValue)% size") }
-                if applyAllZooms, let zc = zoomContext {
-                    if zc.entries.count == 1 {
-                        details.append("P\(zc.entries[0].pageNumber) \(zc.entries[0].zoomPercent)% zoom")
+                if useZoom && !zoomedIncluded.isEmpty {
+                    if zoomedIncluded.count == 1 {
+                        details.append("P\(zoomedIncluded[0].pageNumber) \(zoomedIncluded[0].viewportState.zoomPercent)% zoom")
                     } else {
-                        details.append("all \(zc.entries.count) page zooms")
+                        details.append("all \(zoomedIncluded.count) page zooms")
                     }
                 }
                 let detailSuffix = details.isEmpty ? "" : " (\(details.joined(separator: ", ")))"
 
-                if n > 1 && !chosenStitch {
+                if n > 1 && !target.stitchAsSingleDocument {
                     exportBanner = "Saved \(n) separate \(chosenFormat.fileExtension.uppercased()) files in \(url.deletingLastPathComponent().lastPathComponent)\(detailSuffix)."
                 } else if n > 1 && chosenFormat != .pdf {
                     exportBanner = "Saved stitched \(n)-page image as \(url.lastPathComponent)\(detailSuffix)."
@@ -2221,88 +2315,102 @@ private struct InteractiveCropOverlay: View {
     }
 }
 
-// MARK: - Native NSSavePanel Format, Output Size, Stitch & Multi-Page Zoom Accessory View
+// MARK: - Native NSSavePanel Unified Export Options Accessory View
 
 @MainActor
 private final class SaveExportAccessoryController: NSObject {
-    struct MultiPageZoomContext {
-        struct PageZoomEntry {
-            let pageNumber: Int
-            let zoomPercent: Int
-            let isZoomedOut: Bool
-        }
-        let entries: [PageZoomEntry]
-        let initiallyEnabled: Bool
-
-        func checkboxTitle(totalPageCount: Int) -> String {
-            if entries.count == 1, let only = entries.first {
-                let modeHint = only.isZoomedOut ? "shrunk on white page" : "close-up framing"
-                if totalPageCount > 1 {
-                    return "Apply Page \(only.pageNumber) zoom (\(only.zoomPercent)% — \(modeHint)) to export"
-                } else {
-                    return "Save zoomed view (\(only.zoomPercent)% — \(modeHint))"
-                }
-            }
-            let previewList = entries.prefix(3).map { "P\($0.pageNumber): \($0.zoomPercent)%" }.joined(separator: ", ")
-            let more = entries.count > 3 ? ", …" : ""
-            return "Apply zoomed framing for all \(entries.count) zoomed pages (\(previewList)\(more))"
-        }
-    }
-
     let view: NSView
     private weak var panel: NSSavePanel?
     private let pageCount: Int
+    private let selectedPageNumber: Int
+    private let modePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let formatPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let scalePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let dimensionsLabel = NSTextField(labelWithString: "")
-    private let stitchCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let zoomViewCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let combinedSummaryLabel = NSTextField(wrappingLabelWithString: "")
-    private let estimateDimensions: (ScanExportFormat, Bool, ScanExportScale, Bool) -> String
-    private let summarizeCombinedSettings: (Bool) -> String
+    private let showZoomCheckbox: Bool
+    private let zoomCheckboxTitle: (ScanExportMode) -> String
+    private let estimateDimensions: (ScanExportMode, ScanExportFormat, ScanExportScale, Bool) -> String
+    private let summarizeCombinedSettings: (ScanExportMode, Bool) -> String
+    private let onModeChanged: (ScanExportMode) -> Void
     private let onFormatChanged: (ScanExportFormat) -> Void
     private let onScaleChanged: (ScanExportScale) -> Void
-    private let onStitchChanged: (Bool) -> Void
     private let onZoomViewChanged: (Bool) -> Void
+    private var selectedMode: ScanExportMode
     private var selectedFormat: ScanExportFormat
     private var selectedScale: ScanExportScale
-    private var stitchEnabled: Bool
     private var zoomViewEnabled: Bool
 
     init(
         panel: NSSavePanel,
         pageCount: Int,
+        selectedPageNumber: Int,
+        initialMode: ScanExportMode,
         initialFormat: ScanExportFormat,
         initialScale: ScanExportScale,
-        initialStitch: Bool,
-        zoomContext: MultiPageZoomContext?,
-        estimateDimensions: @escaping (ScanExportFormat, Bool, ScanExportScale, Bool) -> String,
-        summarizeCombinedSettings: @escaping (Bool) -> String,
+        showZoomCheckbox: Bool,
+        initialApplyZoom: Bool,
+        zoomCheckboxTitle: @escaping (ScanExportMode) -> String,
+        estimateDimensions: @escaping (ScanExportMode, ScanExportFormat, ScanExportScale, Bool) -> String,
+        summarizeCombinedSettings: @escaping (ScanExportMode, Bool) -> String,
+        onModeChanged: @escaping (ScanExportMode) -> Void,
         onFormatChanged: @escaping (ScanExportFormat) -> Void,
         onScaleChanged: @escaping (ScanExportScale) -> Void,
-        onStitchChanged: @escaping (Bool) -> Void,
         onZoomViewChanged: @escaping (Bool) -> Void
     ) {
         self.panel = panel
         self.pageCount = pageCount
+        self.selectedPageNumber = selectedPageNumber
+        self.selectedMode = initialMode
         self.selectedFormat = initialFormat
         self.selectedScale = initialScale
-        self.stitchEnabled = initialStitch
-        self.zoomViewEnabled = zoomContext?.initiallyEnabled ?? false
+        self.showZoomCheckbox = showZoomCheckbox
+        self.zoomViewEnabled = initialApplyZoom
+        self.zoomCheckboxTitle = zoomCheckboxTitle
         self.estimateDimensions = estimateDimensions
         self.summarizeCombinedSettings = summarizeCombinedSettings
+        self.onModeChanged = onModeChanged
         self.onFormatChanged = onFormatChanged
         self.onScaleChanged = onScaleChanged
-        self.onStitchChanged = onStitchChanged
         self.onZoomViewChanged = onZoomViewChanged
 
         var height: CGFloat = 72
+        if pageCount > 1 { height += 32 }
+        if showZoomCheckbox { height += 26 }
         if pageCount > 1 { height += 26 }
-        if zoomContext != nil { height += 26 }
-        if pageCount > 1 { height += 26 }
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 470, height: height))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 476, height: height))
         self.view = container
         super.init()
+
+        var constraints: [NSLayoutConstraint] = []
+        var topAnchor: NSLayoutYAxisAnchor = container.topAnchor
+        var topOffset: CGFloat = 10
+
+        if pageCount > 1 {
+            let modeLabel = NSTextField(labelWithString: "Pages:")
+            modeLabel.font = .systemFont(ofSize: 12.5)
+            modeLabel.alignment = .right
+            modeLabel.translatesAutoresizingMaskIntoConstraints = false
+
+            modePopup.target = self
+            modePopup.action = #selector(modeDidChange)
+            modePopup.translatesAutoresizingMaskIntoConstraints = false
+            rebuildModePopupItems()
+
+            container.addSubview(modeLabel)
+            container.addSubview(modePopup)
+            constraints += [
+                modeLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+                modeLabel.topAnchor.constraint(equalTo: topAnchor, constant: topOffset),
+                modeLabel.widthAnchor.constraint(equalToConstant: 82),
+                modePopup.leadingAnchor.constraint(equalTo: modeLabel.trailingAnchor, constant: 8),
+                modePopup.centerYAnchor.constraint(equalTo: modeLabel.centerYAnchor),
+                modePopup.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -16),
+            ]
+            topAnchor = modeLabel.bottomAnchor
+            topOffset = 12
+        }
 
         let formatLabel = NSTextField(labelWithString: "Format:")
         formatLabel.font = .systemFont(ofSize: 12.5)
@@ -2342,9 +2450,9 @@ private final class SaveExportAccessoryController: NSObject {
         container.addSubview(scalePopup)
         container.addSubview(dimensionsLabel)
 
-        var constraints: [NSLayoutConstraint] = [
+        constraints += [
             formatLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
-            formatLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
+            formatLabel.topAnchor.constraint(equalTo: topAnchor, constant: topOffset),
             formatLabel.widthAnchor.constraint(equalToConstant: 82),
             formatPopup.leadingAnchor.constraint(equalTo: formatLabel.trailingAnchor, constant: 8),
             formatPopup.centerYAnchor.constraint(equalTo: formatLabel.centerYAnchor),
@@ -2364,30 +2472,15 @@ private final class SaveExportAccessoryController: NSObject {
 
         var bottomAnchor = scaleLabel.bottomAnchor
 
-        if pageCount > 1 {
-            stitchCheckbox.state = initialStitch ? .on : .off
-            stitchCheckbox.target = self
-            stitchCheckbox.action = #selector(stitchDidChange)
-            stitchCheckbox.translatesAutoresizingMaskIntoConstraints = false
-            updateStitchTitle()
-            container.addSubview(stitchCheckbox)
-            constraints += [
-                stitchCheckbox.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
-                stitchCheckbox.topAnchor.constraint(equalTo: bottomAnchor, constant: 10),
-            ]
-            bottomAnchor = stitchCheckbox.bottomAnchor
-        }
-
-        if let zc = zoomContext {
-            zoomViewCheckbox.state = zc.initiallyEnabled ? .on : .off
+        if showZoomCheckbox {
+            zoomViewCheckbox.state = initialApplyZoom ? .on : .off
             zoomViewCheckbox.target = self
             zoomViewCheckbox.action = #selector(zoomViewDidChange)
             zoomViewCheckbox.translatesAutoresizingMaskIntoConstraints = false
-            zoomViewCheckbox.title = zc.checkboxTitle(totalPageCount: pageCount)
             container.addSubview(zoomViewCheckbox)
             constraints += [
                 zoomViewCheckbox.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
-                zoomViewCheckbox.topAnchor.constraint(equalTo: bottomAnchor, constant: 8),
+                zoomViewCheckbox.topAnchor.constraint(equalTo: bottomAnchor, constant: 10),
             ]
             bottomAnchor = zoomViewCheckbox.bottomAnchor
         }
@@ -2397,7 +2490,7 @@ private final class SaveExportAccessoryController: NSObject {
             combinedSummaryLabel.textColor = .secondaryLabelColor
             combinedSummaryLabel.maximumNumberOfLines = 2
             combinedSummaryLabel.lineBreakMode = .byTruncatingTail
-            combinedSummaryLabel.preferredMaxLayoutWidth = 438
+            combinedSummaryLabel.preferredMaxLayoutWidth = 444
             combinedSummaryLabel.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(combinedSummaryLabel)
             constraints += [
@@ -2411,20 +2504,42 @@ private final class SaveExportAccessoryController: NSObject {
         refreshDynamicLabels()
     }
 
-    private func updateStitchTitle() {
-        if selectedFormat == .pdf {
-            stitchCheckbox.title = "Stitch \(pageCount) pages into one multi-page PDF"
-        } else {
-            stitchCheckbox.title = "Stitch \(pageCount) pages vertically into one \(selectedFormat.fileExtension.uppercased()) image"
+    private func rebuildModePopupItems() {
+        modePopup.removeAllItems()
+        let combinedTitle = selectedFormat == .pdf
+            ? "Combined — Stitch all \(pageCount) pages into 1 multi-page PDF"
+            : "Combined — Stitch all \(pageCount) pages into 1 \(selectedFormat.fileExtension.uppercased())"
+        let items: [(String, ScanExportMode)] = [
+            (combinedTitle, .combined),
+            ("Separate — Save \(pageCount) individual files (one per page)", .separateFiles),
+            ("Page \(selectedPageNumber) Only — Save just the current page", .currentPageOnly),
+        ]
+        for (idx, item) in items.enumerated() {
+            modePopup.addItem(withTitle: item.0)
+            modePopup.item(at: idx)?.representedObject = item.1.rawValue
+            if item.1 == selectedMode {
+                modePopup.selectItem(at: idx)
+            }
         }
     }
 
     private func refreshDynamicLabels() {
-        dimensionsLabel.stringValue = estimateDimensions(selectedFormat, stitchEnabled, selectedScale, zoomViewEnabled)
-        if pageCount > 1 {
-            let summary = summarizeCombinedSettings(zoomViewEnabled)
-            combinedSummaryLabel.stringValue = "All page edits combined: \(summary)"
+        dimensionsLabel.stringValue = estimateDimensions(selectedMode, selectedFormat, selectedScale, zoomViewEnabled)
+        if showZoomCheckbox {
+            zoomViewCheckbox.title = zoomCheckboxTitle(selectedMode)
         }
+        if pageCount > 1 {
+            let summary = summarizeCombinedSettings(selectedMode, zoomViewEnabled)
+            combinedSummaryLabel.stringValue = "Included edits: \(summary)"
+        }
+    }
+
+    @objc private func modeDidChange() {
+        guard let raw = modePopup.selectedItem?.representedObject as? String,
+              let mode = ScanExportMode(rawValue: raw) else { return }
+        selectedMode = mode
+        onModeChanged(mode)
+        refreshDynamicLabels()
     }
 
     @objc private func formatDidChange() {
@@ -2432,7 +2547,9 @@ private final class SaveExportAccessoryController: NSObject {
               let fmt = ScanExportFormat(rawValue: title) else { return }
         selectedFormat = fmt
         onFormatChanged(fmt)
-        updateStitchTitle()
+        if pageCount > 1 {
+            rebuildModePopupItems()
+        }
         refreshDynamicLabels()
 
         if let panel {
@@ -2459,12 +2576,6 @@ private final class SaveExportAccessoryController: NSObject {
         refreshDynamicLabels()
     }
 
-    @objc private func stitchDidChange() {
-        stitchEnabled = (stitchCheckbox.state == .on)
-        onStitchChanged(stitchEnabled)
-        refreshDynamicLabels()
-    }
-
     @objc private func zoomViewDidChange() {
         zoomViewEnabled = (zoomViewCheckbox.state == .on)
         onZoomViewChanged(zoomViewEnabled)
@@ -2477,13 +2588,14 @@ private final class SaveExportAccessoryController: NSObject {
 private struct GoogleDriveUploadSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var store: PrinterStore
+    let selectedPageID: UUID?
+    @Binding var exportMode: ScanExportMode
     @Binding var exportFormat: ScanExportFormat
     @Binding var exportScale: ScanExportScale
-    @Binding var stitchAsSingleDocument: Bool
+    @Binding var applyLiveZoom: Bool
     var onUploaded: (String) -> Void
 
     @State private var fileName: String = ""
-    @State private var applyAllZooms: Bool = true
     @State private var breadcrumbStack: [GoogleDriveFolder] = [.myDriveRoot]
     @State private var visibleFolders: [GoogleDriveFolder] = []
     @State private var folderSearchText: String = ""
@@ -2498,8 +2610,37 @@ private struct GoogleDriveUploadSheet: View {
         breadcrumbStack.last ?? .myDriveRoot
     }
 
-    private var zoomedPages: [ScannedPage] {
-        store.scannedPages.filter(\.viewportState.isZoomed)
+    private var resolvedTarget: (pages: [ScannedPage], stitchAsSingleDocument: Bool) {
+        ScanImageProcessor.resolveExportTarget(
+            allPages: store.scannedPages,
+            selectedPageID: selectedPageID,
+            mode: exportMode
+        )
+    }
+
+    private var zoomedTargetPages: [ScannedPage] {
+        resolvedTarget.pages.filter(\.viewportState.isZoomed)
+    }
+
+    private var selectedPageNumber: Int {
+        if let id = selectedPageID, let p = store.scannedPages.first(where: { $0.id == id }) {
+            return p.pageNumber
+        }
+        return store.scannedPages.last?.pageNumber ?? 1
+    }
+
+    private var uploadButtonLabel: String {
+        if store.isUploadingToGoogleDrive { return "Uploading…" }
+        let target = resolvedTarget
+        if target.pages.count == 1 {
+            return "Upload Page \(target.pages[0].pageNumber) to Drive"
+        }
+        if target.stitchAsSingleDocument {
+            return exportFormat == .pdf
+                ? "Upload Combined \(target.pages.count)-Page PDF"
+                : "Upload Stitched \(exportFormat.fileExtension.uppercased())"
+        }
+        return "Upload \(target.pages.count) Separate Files"
     }
 
     private var destinationDisplayPath: String {
@@ -2581,13 +2722,14 @@ private struct GoogleDriveUploadSheet: View {
                 if store.googleDriveSignedIn {
                     Button {
                         Task {
+                            let target = resolvedTarget
                             let results = await store.uploadScannedPagesToGoogleDrive(
-                                pages: store.scannedPages,
+                                pages: target.pages,
                                 fileName: fileName,
                                 format: exportFormat,
-                                stitchAsSingleDocument: stitchAsSingleDocument,
+                                stitchAsSingleDocument: target.stitchAsSingleDocument,
                                 outputScale: exportScale.factor,
-                                applyLiveZoom: applyAllZooms,
+                                applyLiveZoom: applyLiveZoom,
                                 folderID: store.selectedGoogleDriveFolderID
                             )
                             if !results.isEmpty, let msg = store.googleDriveStatusMessage {
@@ -2602,12 +2744,12 @@ private struct GoogleDriveUploadSheet: View {
                             } else {
                                 Image(systemName: "icloud.and.arrow.up")
                             }
-                            Text(store.isUploadingToGoogleDrive ? "Uploading…" : "Upload to Google Drive")
+                            Text(uploadButtonLabel)
                                 .fontWeight(.semibold)
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(store.isUploadingToGoogleDrive || store.scannedPages.isEmpty || fileName.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(store.isUploadingToGoogleDrive || resolvedTarget.pages.isEmpty || fileName.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
         }
@@ -3008,7 +3150,23 @@ private struct GoogleDriveUploadSheet: View {
             }
 
             GlassCard(padding: 11) {
-                VStack(alignment: .leading, spacing: 8) {
+                let target = resolvedTarget
+                VStack(alignment: .leading, spacing: 9) {
+                    if store.scannedPages.count > 1 {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Pages")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Picker("Pages", selection: $exportMode) {
+                                Text("Combined (1 File)").tag(ScanExportMode.combined)
+                                Text("Separate (\(store.scannedPages.count) Files)").tag(ScanExportMode.separateFiles)
+                                Text("Page \(selectedPageNumber) Only").tag(ScanExportMode.currentPageOnly)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                        }
+                    }
+
                     HStack(spacing: 10) {
                         Picker("Format", selection: $exportFormat) {
                             ForEach(ScanExportFormat.allCases) { f in
@@ -3022,33 +3180,23 @@ private struct GoogleDriveUploadSheet: View {
                         }
                     }
 
-                    if store.scannedPages.count > 1 {
-                        Toggle(
-                            exportFormat == .pdf
-                                ? "Stitch \(store.scannedPages.count) pages into one multi-page PDF"
-                                : "Stitch \(store.scannedPages.count) pages vertically into one \(exportFormat.fileExtension.uppercased())",
-                            isOn: $stitchAsSingleDocument
-                        )
-                        .font(.system(size: 11.5))
-                    }
-
-                    if !zoomedPages.isEmpty {
-                        let list = zoomedPages.prefix(3).map { "P\($0.pageNumber): \($0.viewportState.zoomPercent)%" }.joined(separator: ", ")
-                        let more = zoomedPages.count > 3 ? ", …" : ""
-                        Toggle("Apply zoomed framing (\(list)\(more))", isOn: $applyAllZooms)
+                    if !zoomedTargetPages.isEmpty {
+                        let list = zoomedTargetPages.prefix(3).map { "P\($0.pageNumber): \($0.viewportState.zoomPercent)%" }.joined(separator: ", ")
+                        let more = zoomedTargetPages.count > 3 ? ", …" : ""
+                        Toggle("Include zoomed framing (\(list)\(more))", isOn: $applyLiveZoom)
                             .font(.system(size: 11.5))
                     }
 
                     let dims = ScanImageProcessor.estimatedOutputDescription(
-                        for: store.scannedPages,
+                        for: target.pages,
                         format: exportFormat,
-                        stitchAsSingleDocument: stitchAsSingleDocument,
+                        stitchAsSingleDocument: target.stitchAsSingleDocument,
                         outputScale: exportScale.factor,
-                        applyLiveZoom: applyAllZooms
+                        applyLiveZoom: applyLiveZoom
                     )
                     let summary = ScanImageProcessor.combinedSettingsSummary(
-                        for: store.scannedPages,
-                        includeLiveZoom: applyAllZooms
+                        for: target.pages,
+                        includeLiveZoom: applyLiveZoom
                     )
                     Text("\(dims) · \(summary)")
                         .font(.system(size: 10.5, design: .monospaced))
