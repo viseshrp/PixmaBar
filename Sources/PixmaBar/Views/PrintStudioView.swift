@@ -13,6 +13,7 @@ public struct PrintStudioView: View {
     @State private var panDragStart: CGSize? = nil
     @State private var lastFittedRect: CGRect = .zero
     @State private var lastViewportSize: CGSize = .zero
+    @FocusState private var isCustomPagesFocused: Bool
 
     public init(store: PrinterStore) {
         self.store = store
@@ -51,9 +52,8 @@ public struct PrintStudioView: View {
         .sheet(isPresented: $store.showPrintConfirmSheet) {
             printConfirmationSheet
         }
-        .onChange(of: store.printSettings) { _, _ in
-            store.preflightResult = nil
-            store.updatePrintPreview()
+        .onChange(of: store.printSettings) { oldSettings, newSettings in
+            store.handlePrintSettingsChanged(from: oldSettings, to: newSettings)
         }
         .onChange(of: store.blackAndWhiteOnlyMode) { _, _ in
             store.preflightResult = nil
@@ -383,33 +383,70 @@ public struct PrintStudioView: View {
 
     @ViewBuilder
     private var previewPaginationAndPicker: some View {
-        if store.printTotalPages > 1 {
-            HStack(spacing: 6) {
-                Button {
-                    store.printPreviewPageIndex = max(0, store.printPreviewPageIndex - 1)
-                    store.updatePrintPreview()
-                } label: {
-                    Image(systemName: "chevron.left")
-                }
-                .disabled(store.printPreviewPageIndex <= 0)
+        if let err = store.printSelectionError {
+            let isEmptyCustom = (err == .emptyCustomInput)
+            HStack(spacing: 5) {
+                Image(systemName: isEmptyCustom ? "info.circle.fill" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 10.5))
+                Text(isEmptyCustom ? "Enter pages" : "Invalid pages")
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isEmptyCustom ? PixmaTheme.warnAmber : PixmaTheme.dangerRed)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(
+                (isEmptyCustom ? PixmaTheme.warnAmber : PixmaTheme.dangerRed).opacity(0.12),
+                in: Capsule()
+            )
+            .fixedSize(horizontal: true, vertical: false)
+        } else if !store.selectedPrintPages.isEmpty {
+            let pages = store.selectedPrintPages
+            let total = max(1, store.printTotalPages)
+            let seqIdx = max(0, min(store.printPreviewSequenceIndex, pages.count - 1))
+            let currentSourcePage = pages[seqIdx]
+            let isFiltered = store.printSettings.pageSelectionMode != .all || pages.count != total
 
-                Text("Page \(store.printPreviewPageIndex + 1) of \(store.printTotalPages)")
+            if pages.count > 1 {
+                HStack(spacing: 6) {
+                    Button {
+                        store.stepPrintPreviewSequence(by: -1)
+                    } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    .disabled(seqIdx <= 0)
+
+                    Text(
+                        isFiltered
+                            ? "Page \(currentSourcePage) · \(seqIdx + 1) of \(pages.count) selected"
+                            : "Page \(currentSourcePage) of \(total)"
+                    )
                     .font(.system(size: 11.5, weight: .medium))
                     .monospacedDigit()
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
 
-                Button {
-                    store.printPreviewPageIndex = min(store.printTotalPages - 1, store.printPreviewPageIndex + 1)
-                    store.updatePrintPreview()
-                } label: {
-                    Image(systemName: "chevron.right")
+                    Button {
+                        store.stepPrintPreviewSequence(by: 1)
+                    } label: {
+                        Image(systemName: "chevron.right")
+                    }
+                    .disabled(seqIdx >= pages.count - 1)
                 }
-                .disabled(store.printPreviewPageIndex >= store.printTotalPages - 1)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+            } else if total > 1 {
+                Text("Page \(currentSourcePage) · 1 of 1 selected")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .fixedSize(horizontal: true, vertical: false)
         }
         Button("Choose Another…") { openFilePicker() }
             .buttonStyle(.bordered)
@@ -540,6 +577,50 @@ public struct PrintStudioView: View {
                         }
                     }
 
+                    LabeledControl("Pages") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Picker("Pages", selection: Binding(
+                                get: { store.printSettings.pageSelectionMode },
+                                set: { newMode in
+                                    store.printSettings.pageSelectionMode = newMode
+                                    store.printSettings.pageRangeStart = nil
+                                    store.printSettings.pageRangeEnd = nil
+                                    if newMode == .custom {
+                                        Task { @MainActor in
+                                            isCustomPagesFocused = true
+                                        }
+                                    }
+                                }
+                            )) {
+                                ForEach(PrintPageSelectionMode.allCases) { mode in
+                                    Text(mode.displayName).tag(mode)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            if store.printSettings.pageSelectionMode == .custom {
+                                let hasHardError: Bool = {
+                                    guard store.printSource != nil, let err = store.printSelectionError else { return false }
+                                    return err != .emptyCustomInput
+                                }()
+                                TextField("", text: $store.printSettings.customPageRange, prompt: Text("e.g. 1-5, 8, 11-13"))
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .focused($isCustomPagesFocused)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .strokeBorder(
+                                                hasHardError ? PixmaTheme.dangerRed.opacity(0.75) : Color.clear,
+                                                lineWidth: 1.25
+                                            )
+                                    )
+                            }
+
+                            pageSelectionFeedbackView
+                        }
+                    }
+                    .disabled(store.printSource == nil)
+
                     HStack {
                         Text("Copies")
                             .font(.system(size: 12.5))
@@ -551,27 +632,6 @@ public struct PrintStudioView: View {
                         )
                         .monospacedDigit()
                         .fixedSize(horizontal: true, vertical: false)
-                    }
-
-                    if store.printTotalPages > 1 {
-                        HStack(spacing: 8) {
-                            Text("Pages")
-                                .font(.system(size: 12.5))
-                            Spacer(minLength: 4)
-                            TextField("From", value: Binding(
-                                get: { store.printSettings.pageRangeStart ?? 1 },
-                                set: { store.printSettings.pageRangeStart = max(1, min($0, store.printTotalPages)) }
-                            ), format: .number)
-                            .frame(width: 48)
-                            .textFieldStyle(.roundedBorder)
-                            Text("to").font(.system(size: 11.5)).foregroundStyle(.secondary)
-                            TextField("To", value: Binding(
-                                get: { store.printSettings.pageRangeEnd ?? store.printTotalPages },
-                                set: { store.printSettings.pageRangeEnd = max(1, min($0, store.printTotalPages)) }
-                            ), format: .number)
-                            .frame(width: 48)
-                            .textFieldStyle(.roundedBorder)
-                        }
                     }
                 }
             }
@@ -586,9 +646,15 @@ public struct PrintStudioView: View {
                             .foregroundStyle(Color.accentColor)
 
                         Toggle(isOn: $store.printSettings.reversePageOrder) {
-                            Text("Reverse Page Order (Face-Up Stack)")
-                                .font(.system(size: 12))
-                                .fixedSize(horizontal: false, vertical: true)
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text("Reverse Page Order (Face-Up Stack)")
+                                    .font(.system(size: 12))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text("Sends pages last-to-first so face-up output matches your sequence.")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
 
                         Toggle(isOn: $store.printSettings.useIPPS) {
@@ -617,6 +683,18 @@ public struct PrintStudioView: View {
                                 Text("Payload: \(ByteCountFormatter.string(fromByteCount: Int64(pre.payloadBytes), countStyle: .file)) (\(pre.pageCount)p)")
                                     .font(.system(size: 11, design: .monospaced))
                                     .fixedSize(horizontal: false, vertical: true)
+                                if !pre.selectedPages.isEmpty {
+                                    Text("Sequence: \(ResolvedPrintPages.formatCompact(pre.selectedPages, maxItems: 10))")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                if pre.printOrderPages.count > 1 && pre.printOrderPages != pre.selectedPages {
+                                    Text("Send order: \(ResolvedPrintPages.formatCompact(pre.printOrderPages, maxItems: 10)) (Reverse)")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                                 Text("IPP Validate-Job: \(String(format: "0x%04x", pre.ippValidationStatus)) (\(pre.ippValidationMessage))")
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(.secondary)
@@ -646,7 +724,7 @@ public struct PrintStudioView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.large)
-                .disabled(store.printSource == nil || store.selectedPrinter == nil || store.isPreflightingPrint || store.isSubmittingPrint)
+                .disabled(store.printSource == nil || store.selectedPrinter == nil || store.isPreflightingPrint || store.isSubmittingPrint || store.printSelectionErrorMessage != nil)
 
                 Button {
                     store.showPrintConfirmSheet = true
@@ -665,7 +743,7 @@ public struct PrintStudioView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(store.printSource == nil || store.selectedPrinter == nil || store.isSubmittingPrint)
+                .disabled(store.printSource == nil || store.selectedPrinter == nil || store.isSubmittingPrint || store.printSelectionErrorMessage != nil)
             }
         }
     }
@@ -689,12 +767,45 @@ public struct PrintStudioView: View {
             }
 
             GlassCard(padding: 12) {
+                let pages = store.selectedPrintPages
+                let total = max(1, store.printTotalPages)
+                let copies = store.printSettings.clampedCopies
+                let totalSheets = pages.count * copies
+                let seqCompact = ResolvedPrintPages.formatCompact(pages, maxItems: 10)
+                let sendOrder = store.selectedPrintOrderPages
+                let orderCompact = ResolvedPrintPages.formatCompact(sendOrder, maxItems: 10)
+
+                let pagesLabel: String = {
+                    guard !pages.isEmpty else { return "—" }
+                    let plural = pages.count == 1 ? "" : "s"
+                    switch store.printSettings.pageSelectionMode {
+                    case .all:
+                        return "All (\(pages.count) page\(plural))"
+                    case .odd:
+                        return "Odd · \(pages.count) of \(total) (\(seqCompact))"
+                    case .even:
+                        return "Even · \(pages.count) of \(total) (\(seqCompact))"
+                    case .custom:
+                        return "Custom · \(pages.count) page\(plural) (\(seqCompact))"
+                    }
+                }()
+
+                let orderLabel: String = {
+                    if pages.count <= 1 { return "Single page" }
+                    if store.printSettings.reversePageOrder {
+                        return "Reverse (Face-Up: \(orderCompact))"
+                    }
+                    return "Standard (\(seqCompact))"
+                }()
+
                 VStack(alignment: .leading, spacing: 7) {
                     confirmRow("Document", store.printSource?.displayName ?? "—")
                     confirmRow("Printer", "\(store.selectedPrinter?.model ?? "—") (\(store.selectedPrinter?.preferredAddress ?? ""))")
+                    confirmRow("Pages", pagesLabel, lineLimit: 2)
                     confirmRow("Paper", "\(store.printSettings.mediaSize.displayName)\(store.printSettings.effectiveBorderless ? " · Borderless" : "")")
                     confirmRow("Color & Quality", "\(store.printSettings.colorMode.displayName) · \(store.printSettings.quality.displayName) (600 DPI)")
-                    confirmRow("Copies & Order", "\(store.printSettings.clampedCopies) cop\(store.printSettings.clampedCopies == 1 ? "y" : "ies") · \(store.printSettings.reversePageOrder ? "Reverse" : "Standard")")
+                    confirmRow("Copies & Sheets", "\(copies) cop\(copies == 1 ? "y" : "ies") · \(totalSheets) sheet\(totalSheets == 1 ? "" : "s") total")
+                    confirmRow("Print Order", orderLabel, lineLimit: 2)
                 }
             }
 
@@ -730,12 +841,14 @@ public struct PrintStudioView: View {
                             Task { await store.executeConfirmedPrint() }
                         }
                         .buttonStyle(.bordered)
+                        .disabled(store.printSelectionErrorMessage != nil)
                     }
                     Button("Confirm & Print") {
                         Task { await store.executeConfirmedPrint() }
                     }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
+                    .disabled(store.printSelectionErrorMessage != nil)
                 }
             }
         }
@@ -744,8 +857,56 @@ public struct PrintStudioView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func confirmRow(_ label: String, _ value: String) -> some View {
-        HStack(spacing: 10) {
+    @ViewBuilder
+    private var pageSelectionFeedbackView: some View {
+        if store.printSource == nil {
+            Text("Open a document to select pages.")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            switch store.resolvedPrintPagesResult {
+            case .failure(let error):
+                let isEmptyCustom = (error == .emptyCustomInput)
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: isEmptyCustom ? "info.circle.fill" : "exclamationmark.circle.fill")
+                        .font(.system(size: 10.5))
+                        .padding(.top, 1)
+                    Text(error.localizedDescription)
+                        .font(.system(size: 10.5, weight: isEmptyCustom ? .regular : .medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(isEmptyCustom ? Color.secondary : PixmaTheme.dangerRed)
+
+            case .success(let resolved):
+                let total = max(1, store.printTotalPages)
+                let seq = ResolvedPrintPages.formatCompact(resolved.oneBasedPages, maxItems: 10)
+                VStack(alignment: .leading, spacing: 2) {
+                    if store.printSettings.pageSelectionMode == .all {
+                        Text(total == 1 ? "1 page" : "\(resolved.count) pages")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("\(resolved.count) page\(resolved.count == 1 ? "" : "s") (of \(total)) · \(seq)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if resolved.count > 1 && store.printSettings.reversePageOrder {
+                        let sendOrder = ResolvedPrintPages.formatCompact(resolved.printOrderPages(reverse: true), maxItems: 10)
+                        Text("Face-up send order: \(sendOrder)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func confirmRow(_ label: String, _ value: String, lineLimit: Int = 1) -> some View {
+        HStack(alignment: lineLimit > 1 ? .top : .center, spacing: 10) {
             Text(label)
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
@@ -753,7 +914,8 @@ public struct PrintStudioView: View {
             Spacer(minLength: 8)
             Text(value)
                 .font(.system(size: 12, weight: .semibold))
-                .lineLimit(1)
+                .multilineTextAlignment(.trailing)
+                .lineLimit(lineLimit)
                 .truncationMode(.middle)
         }
     }

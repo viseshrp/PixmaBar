@@ -32,19 +32,41 @@ public struct RenderedPrintPayload: Sendable {
     public let mimeType: String          // "image/urf" or "image/jpeg"
     public let data: Data
     public let pageCount: Int
+    public let selectedPages: [Int]
+    public let printOrderPages: [Int]
     public let pixelWidth: Int
     public let pixelHeight: Int
+
+    public init(
+        mimeType: String,
+        data: Data,
+        pageCount: Int,
+        selectedPages: [Int] = [],
+        printOrderPages: [Int] = [],
+        pixelWidth: Int,
+        pixelHeight: Int
+    ) {
+        self.mimeType = mimeType
+        self.data = data
+        self.pageCount = pageCount
+        self.selectedPages = selectedPages
+        self.printOrderPages = printOrderPages
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+    }
 }
 
 public enum RasterizerError: Error, LocalizedError, Sendable {
     case failedToLoadDocument(String)
     case noPagesInRange
+    case invalidPageSelection(PrintPageSelectionError)
     case contextCreationFailed
 
     public var errorDescription: String? {
         switch self {
         case .failedToLoadDocument(let m): return "Could not open document: \(m)"
         case .noPagesInRange: return "Selected page range contains no pages"
+        case .invalidPageSelection(let e): return e.localizedDescription
         case .contextCreationFailed: return "Failed to create CoreGraphics raster context"
         }
     }
@@ -53,7 +75,7 @@ public enum RasterizerError: Error, LocalizedError, Sendable {
 /// Converts PDFs, Images (PNG/JPEG/HEIC/TIFF), and Text files into
 /// Canon MX490-ready 600 DPI Apple Raster (`image/urf`) or direct `image/jpeg`,
 /// honoring standard vs borderless margins, sRGB / Generic Gray Gamma 2.2 ICC profiles,
-/// and Reverse page ordering (for MX490 face-up output tray).
+/// custom/random page sequences, and Reverse page ordering (for MX490 face-up output tray).
 public enum DocumentRasterizer {
     public static let maxDirectJPEGBytes = 12_582_912 // 12 MiB (from MX490 PPD & IPP)
     public static let maxDirectJPEGDimension = 9600
@@ -98,22 +120,24 @@ public enum DocumentRasterizer {
         source: PrintDocumentSource,
         settings: PrintJobSettings
     ) throws -> RenderedPrintPayload {
-        // Direct JPEG passthrough when user selects Auto/DirectJPEG on a single color JPEG within limits
-        if settings.rasterFormat == .directJPEG || (settings.rasterFormat == .auto && !settings.colorMode.rendersGrayscale) {
+        let totalPages = max(1, pageCount(for: source))
+        let resolved: ResolvedPrintPages
+        do {
+            resolved = try settings.resolvedPages(totalPages: totalPages)
+        } catch let error as PrintPageSelectionError {
+            throw RasterizerError.invalidPageSelection(error)
+        }
+
+        let orderedPages = resolved.printOrderPages(reverse: settings.reversePageOrder)
+        let indices = resolved.printOrderIndices(reverse: settings.reversePageOrder)
+        guard !indices.isEmpty else { throw RasterizerError.noPagesInRange }
+
+        // Direct JPEG passthrough only when the validated selection resolves to exactly 1 page
+        if resolved.count == 1,
+           settings.rasterFormat == .directJPEG || (settings.rasterFormat == .auto && !settings.colorMode.rendersGrayscale) {
             if let direct = tryDirectJPEGPassthroughIfEligible(source: source, settings: settings) {
                 return direct
             }
-        }
-
-        let totalPages = max(1, pageCount(for: source))
-        let startIdx = max(0, (settings.pageRangeStart ?? 1) - 1)
-        let endIdx = min(totalPages - 1, (settings.pageRangeEnd ?? totalPages) - 1)
-        guard startIdx <= endIdx else { throw RasterizerError.noPagesInRange }
-
-        var indices = Array(startIdx...endIdx)
-        // MX490 outputs face-up (last-to-first), so Apple PPD defaults to Reverse order for multi-page jobs.
-        if settings.reversePageOrder && indices.count > 1 {
-            indices.reverse()
         }
 
         let dims = settings.mediaSize.pixelSize600DPI
@@ -129,6 +153,8 @@ public enum DocumentRasterizer {
                 mimeType: "image/jpeg",
                 data: jpeg,
                 pageCount: 1,
+                selectedPages: resolved.oneBasedPages,
+                printOrderPages: orderedPages,
                 pixelWidth: dims.width,
                 pixelHeight: dims.height
             )
@@ -161,6 +187,8 @@ public enum DocumentRasterizer {
             mimeType: "image/urf",
             data: urfData,
             pageCount: urfPages.count,
+            selectedPages: resolved.oneBasedPages,
+            printOrderPages: orderedPages,
             pixelWidth: dims.width,
             pixelHeight: dims.height
         )
@@ -193,7 +221,15 @@ public enum DocumentRasterizer {
               (16...maxDirectJPEGDimension).contains(h) else {
             return nil
         }
-        return RenderedPrintPayload(mimeType: "image/jpeg", data: data, pageCount: 1, pixelWidth: w, pixelHeight: h)
+        return RenderedPrintPayload(
+            mimeType: "image/jpeg",
+            data: data,
+            pageCount: 1,
+            selectedPages: [1],
+            printOrderPages: [1],
+            pixelWidth: w,
+            pixelHeight: h
+        )
     }
 
     private static func renderSinglePageToCGImage(

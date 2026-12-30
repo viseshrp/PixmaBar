@@ -1742,3 +1742,267 @@ struct TimedScanSeriesTests {
         #expect(state.phase == .idle)
     }
 }
+
+@Suite("Custom Page Selection & Random Sequence Printing")
+struct PrintPageSelectionTests {
+    private static func makeColoredMultiPagePDF(colors: [(r: UInt8, g: UInt8, b: UInt8)]) throws -> URL {
+        let tmpPDF = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pixmabar_multipage_\(UUID().uuidString).pdf")
+        var mediaBox = CGRect(x: 0, y: 0, width: 288, height: 432) // 4x6 in points
+        guard let consumer = CGDataConsumer(url: tmpPDF as CFURL),
+              let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            throw RasterizerError.failedToLoadDocument("Could not create multi-page PDF context")
+        }
+        for c in colors {
+            ctx.beginPDFPage(nil)
+            ctx.setFillColor(
+                red: CGFloat(c.r) / 255.0,
+                green: CGFloat(c.g) / 255.0,
+                blue: CGFloat(c.b) / 255.0,
+                alpha: 1.0
+            )
+            ctx.fill(mediaBox)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+        return tmpPDF
+    }
+
+    private static func makeSingleColorJPEG(r: UInt8, g: UInt8, b: UInt8, width: Int = 64, height: Int = 64) throws -> Data {
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw RasterizerError.failedToLoadDocument("Could not allocate test CGContext")
+        }
+        ctx.setFillColor(red: CGFloat(r) / 255.0, green: CGFloat(g) / 255.0, blue: CGFloat(b) / 255.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let cg = ctx.makeImage() else {
+            throw RasterizerError.failedToLoadDocument("Could not create test CGImage")
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw RasterizerError.failedToLoadDocument("Could not create JPEG destination")
+        }
+        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            throw RasterizerError.failedToLoadDocument("Could not finalize JPEG")
+        }
+        return out as Data
+    }
+
+    private static func centerRGB(of page: URFRasterEncoder.DecodedPage) -> (r: UInt8, g: UInt8, b: UInt8) {
+        let x = page.width / 2
+        let y = page.height / 2
+        let idx = (y * page.width + x) * 3
+        return (page.pixels[idx], page.pixels[idx + 1], page.pixels[idx + 2])
+    }
+
+    private static func matches(_ actual: (r: UInt8, g: UInt8, b: UInt8), _ expected: (r: UInt8, g: UInt8, b: UInt8), tolerance: Int = 6) -> Bool {
+        abs(Int(actual.r) - Int(expected.r)) <= tolerance &&
+        abs(Int(actual.g) - Int(expected.g)) <= tolerance &&
+        abs(Int(actual.b) - Int(expected.b)) <= tolerance
+    }
+
+    @Test("All, Odd pages only, and Even pages only resolve accurately including 1-page edge case")
+    func testStandardPageSelectionModes() throws {
+        var settings = PrintJobSettings()
+        #expect(settings.pageSelectionMode == .all)
+        #expect(try settings.resolvedPages(totalPages: 5).oneBasedPages == [1, 2, 3, 4, 5])
+        #expect(try settings.resolvedPages(totalPages: 1).oneBasedPages == [1])
+
+        settings.pageSelectionMode = .odd
+        #expect(try settings.resolvedPages(totalPages: 5).oneBasedPages == [1, 3, 5])
+        #expect(try settings.resolvedPages(totalPages: 6).oneBasedPages == [1, 3, 5])
+        #expect(try settings.resolvedPages(totalPages: 1).oneBasedPages == [1])
+
+        settings.pageSelectionMode = .even
+        #expect(try settings.resolvedPages(totalPages: 5).oneBasedPages == [2, 4])
+        #expect(try settings.resolvedPages(totalPages: 6).oneBasedPages == [2, 4, 6])
+
+        #expect(throws: PrintPageSelectionError.noMatchingPagesInMode(mode: .even, totalPages: 1)) {
+            try settings.resolvedPages(totalPages: 1)
+        }
+        #expect(settings.pageSelectionError(totalPages: 1)?.localizedDescription.contains("no even pages") == true)
+    }
+
+    @Test("Custom parser handles Chrome ranges, random order, reversed ranges, duplicates, whitespace, and en-dashes")
+    func testCustomPageSequenceParsing() throws {
+        #expect(try PrintPageSelectionParser.parse("1-5, 8, 11-13", totalPages: 15).oneBasedPages == [1, 2, 3, 4, 5, 8, 11, 12, 13])
+        #expect(try PrintPageSelectionParser.parse("7, 2, 4-5, 1", totalPages: 10).oneBasedPages == [7, 2, 4, 5, 1])
+        #expect(try PrintPageSelectionParser.parse("5-3", totalPages: 10).oneBasedPages == [5, 4, 3])
+        #expect(try PrintPageSelectionParser.parse(" 10 - 8 ,  1 , 3–5 , 2 ", totalPages: 10).oneBasedPages == [10, 9, 8, 1, 3, 4, 5, 2])
+        #expect(try PrintPageSelectionParser.parse("2, 1, 2", totalPages: 3).oneBasedPages == [2, 1, 2])
+        #expect(try PrintPageSelectionParser.parse("2, 1, 2", totalPages: 3).containsDuplicates == true)
+        #expect(try PrintPageSelectionParser.parse("4-4", totalPages: 6).oneBasedPages == [4])
+
+        // Verify reversePageOrder transformation preserves exact reversed user sequence
+        let randomSeq = try PrintPageSelectionParser.parse("7, 2, 4-5, 1", totalPages: 10)
+        #expect(randomSeq.printOrderPages(reverse: false) == [7, 2, 4, 5, 1])
+        #expect(randomSeq.printOrderPages(reverse: true) == [1, 5, 4, 2, 7])
+        #expect(randomSeq.printOrderIndices(reverse: true) == [0, 4, 3, 1, 6])
+
+        let single = try PrintPageSelectionParser.parse("4", totalPages: 10)
+        #expect(single.printOrderPages(reverse: true) == [4])
+    }
+
+    @Test("Custom parser rejects empty input, bad commas, malformed ranges, zero, out-of-bounds, and runaway expansions")
+    func testCustomPageSelectionValidationErrors() {
+        #expect(throws: PrintPageSelectionError.emptyCustomInput) {
+            try PrintPageSelectionParser.parse("", totalPages: 10)
+        }
+        #expect(throws: PrintPageSelectionError.emptyCustomInput) {
+            try PrintPageSelectionParser.parse("   \t\n ", totalPages: 10)
+        }
+        #expect(throws: PrintPageSelectionError.emptySegment) {
+            try PrintPageSelectionParser.parse("1, 3,", totalPages: 10)
+        }
+        #expect(throws: PrintPageSelectionError.emptySegment) {
+            try PrintPageSelectionParser.parse("1, , 3", totalPages: 10)
+        }
+        #expect(throws: PrintPageSelectionError.invalidSyntax("-3")) {
+            try PrintPageSelectionParser.parse("-3", totalPages: 10)
+        }
+        #expect(throws: PrintPageSelectionError.invalidSyntax("3-")) {
+            try PrintPageSelectionParser.parse("3-", totalPages: 10)
+        }
+        #expect(throws: PrintPageSelectionError.invalidSyntax("1--3")) {
+            try PrintPageSelectionParser.parse("1--3", totalPages: 10)
+        }
+        #expect(throws: PrintPageSelectionError.invalidSyntax("1-3-5")) {
+            try PrintPageSelectionParser.parse("1-3-5", totalPages: 10)
+        }
+        #expect(throws: PrintPageSelectionError.invalidSyntax("abc")) {
+            try PrintPageSelectionParser.parse("abc", totalPages: 10)
+        }
+        #expect(throws: PrintPageSelectionError.invalidSyntax("2.5")) {
+            try PrintPageSelectionParser.parse("2.5", totalPages: 10)
+        }
+        #expect(throws: PrintPageSelectionError.outOfBounds(page: 0, maxPage: 10)) {
+            try PrintPageSelectionParser.parse("0", totalPages: 10)
+        }
+        #expect(throws: PrintPageSelectionError.outOfBounds(page: 12, maxPage: 10)) {
+            try PrintPageSelectionParser.parse("1-5, 12", totalPages: 10)
+        }
+        #expect(throws: PrintPageSelectionError.outOfBounds(page: 11, maxPage: 10)) {
+            try PrintPageSelectionParser.parse("2-11", totalPages: 10)
+        }
+        #expect(throws: PrintPageSelectionError.tooManySelectedPages(limit: 500)) {
+            let excessive = Array(repeating: "1-100", count: 6).joined(separator: ", ")
+            _ = try PrintPageSelectionParser.parse(excessive, totalPages: 100)
+        }
+    }
+
+    @Test("Compact sequence formatter, legacy range fallback, and PrintJobSettings Codable round-trip")
+    func testFormattingLegacyRangeAndCodable() throws {
+        #expect(ResolvedPrintPages.formatCompact([1, 2, 3, 4, 5, 8, 11, 12, 13]) == "1-5, 8, 11-13")
+        #expect(ResolvedPrintPages.formatCompact([7, 2, 5, 4, 3, 1]) == "7, 2, 5-3, 1")
+        #expect(ResolvedPrintPages.formatCompact([1, 2, 3, 5, 7, 9], maxItems: 2) == "1-3, 5, …")
+        #expect(ResolvedPrintPages.formatCompact([]) == "—")
+
+        var legacy = PrintJobSettings()
+        legacy.pageRangeStart = 2
+        legacy.pageRangeEnd = 4
+        #expect(try legacy.resolvedPages(totalPages: 6).oneBasedPages == [2, 3, 4])
+
+        var custom = PrintJobSettings()
+        custom.pageSelectionMode = .custom
+        custom.customPageRange = "7, 2, 4-5, 1"
+        custom.reversePageOrder = false
+        let data = try JSONEncoder().encode(custom)
+        let decoded = try JSONDecoder().decode(PrintJobSettings.self, from: data)
+        #expect(decoded == custom)
+    }
+
+    @Test("DocumentRasterizer emits exact page counts and pixel order for Odd, Even, Custom random, reversed ranges, and duplicates")
+    func testDocumentRasterizerCustomSequences() throws {
+        let palette: [(r: UInt8, g: UInt8, b: UInt8)] = [
+            (230, 30, 30),    // Page 1: Red
+            (30, 190, 40),    // Page 2: Green
+            (30, 70, 230),    // Page 3: Blue
+            (240, 220, 20),   // Page 4: Yellow
+            (20, 210, 220),   // Page 5: Cyan
+            (215, 40, 205),   // Page 6: Magenta
+        ]
+        let tmpPDF = try Self.makeColoredMultiPagePDF(colors: palette)
+        defer { try? FileManager.default.removeItem(at: tmpPDF) }
+        let source = PrintDocumentSource.pdf(tmpPDF)
+        #expect(DocumentRasterizer.pageCount(for: source) == 6)
+
+        func verify(mode: PrintPageSelectionMode, custom: String = "", reverse: Bool, expectedOneBased: [Int]) throws {
+            var s = PrintJobSettings()
+            s.mediaSize = .photo4x6
+            s.borderless = true
+            s.colorMode = .color
+            s.reversePageOrder = reverse
+            s.pageSelectionMode = mode
+            s.customPageRange = custom
+
+            let payload = try DocumentRasterizer.buildPrintPayload(source: source, settings: s)
+            let expectedOrder = (reverse && expectedOneBased.count > 1) ? Array(expectedOneBased.reversed()) : expectedOneBased
+            #expect(payload.mimeType == "image/urf")
+            #expect(payload.pageCount == expectedOrder.count)
+            #expect(payload.selectedPages == expectedOneBased)
+            #expect(payload.printOrderPages == expectedOrder)
+
+            let decoded = try URFRasterEncoder.decode(payload.data)
+            #expect(decoded.count == expectedOrder.count)
+            for (idx, pageNum) in expectedOrder.enumerated() {
+                let rgb = Self.centerRGB(of: decoded[idx])
+                #expect(Self.matches(rgb, palette[pageNum - 1]), "Expected page \(pageNum) RGB \(palette[pageNum - 1]), got \(rgb) at output index \(idx)")
+            }
+        }
+
+        try verify(mode: .odd, reverse: false, expectedOneBased: [1, 3, 5])
+        try verify(mode: .even, reverse: false, expectedOneBased: [2, 4, 6])
+        try verify(mode: .custom, custom: "6, 2, 4-5, 1", reverse: false, expectedOneBased: [6, 2, 4, 5, 1])
+        try verify(mode: .custom, custom: "6, 2, 4-5, 1", reverse: true, expectedOneBased: [6, 2, 4, 5, 1])
+        try verify(mode: .custom, custom: "5-3", reverse: false, expectedOneBased: [5, 4, 3])
+        try verify(mode: .custom, custom: "2, 1, 2", reverse: false, expectedOneBased: [2, 1, 2])
+
+        // Out-of-bounds custom selection must throw RasterizerError.invalidPageSelection
+        var bad = PrintJobSettings()
+        bad.pageSelectionMode = .custom
+        bad.customPageRange = "1, 9"
+        #expect(throws: RasterizerError.self) {
+            try DocumentRasterizer.buildPrintPayload(source: source, settings: bad)
+        }
+    }
+
+    @Test("Direct JPEG passthrough validates page selection before bypassing rasterizer")
+    func testDirectJPEGPassthroughHonorsPageSelectionValidation() throws {
+        let jpeg = try Self.makeSingleColorJPEG(r: 20, g: 120, b: 220)
+        let source = PrintDocumentSource.rawImageData(jpeg, suggestedName: "single.jpg")
+
+        var evenSettings = PrintJobSettings()
+        evenSettings.rasterFormat = .directJPEG
+        evenSettings.pageSelectionMode = .even
+        #expect(throws: RasterizerError.self) {
+            try DocumentRasterizer.buildPrintPayload(source: source, settings: evenSettings)
+        }
+
+        var oobSettings = PrintJobSettings()
+        oobSettings.rasterFormat = .directJPEG
+        oobSettings.pageSelectionMode = .custom
+        oobSettings.customPageRange = "2"
+        #expect(throws: RasterizerError.self) {
+            try DocumentRasterizer.buildPrintPayload(source: source, settings: oobSettings)
+        }
+
+        var okSettings = PrintJobSettings()
+        okSettings.rasterFormat = .directJPEG
+        okSettings.pageSelectionMode = .custom
+        okSettings.customPageRange = "1"
+        let payload = try DocumentRasterizer.buildPrintPayload(source: source, settings: okSettings)
+        #expect(payload.mimeType == "image/jpeg")
+        #expect(payload.pageCount == 1)
+        #expect(payload.selectedPages == [1])
+        #expect(payload.printOrderPages == [1])
+    }
+}

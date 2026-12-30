@@ -676,6 +676,203 @@ public enum RasterTransportFormat: String, CaseIterable, Identifiable, Sendable,
     }
 }
 
+public enum PrintPageSelectionMode: String, CaseIterable, Identifiable, Sendable, Codable {
+    case all = "all"
+    case odd = "odd"
+    case even = "even"
+    case custom = "custom"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .all: return "All"
+        case .odd: return "Odd pages only"
+        case .even: return "Even pages only"
+        case .custom: return "Custom"
+        }
+    }
+}
+
+public enum PrintPageSelectionError: Error, LocalizedError, Sendable, Equatable {
+    case emptyCustomInput
+    case invalidSyntax(String)
+    case emptySegment
+    case outOfBounds(page: Int, maxPage: Int)
+    case noMatchingPagesInMode(mode: PrintPageSelectionMode, totalPages: Int)
+    case tooManySelectedPages(limit: Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyCustomInput:
+            return "Enter pages to print (e.g. 1-5, 8, 11-13)."
+        case .emptySegment:
+            return "Remove extra commas or enter a page number (e.g. 1-5, 8, 11-13)."
+        case .invalidSyntax(let token):
+            return "Invalid page specification '\(token)'. Use numbers or ranges like 1-5, 8, 11-13."
+        case .outOfBounds(let page, let maxPage):
+            if maxPage <= 1 {
+                return "Page \(page) is out of range. This document has 1 page."
+            }
+            return "Page \(page) is out of range. Enter values between 1 and \(maxPage)."
+        case .noMatchingPagesInMode(let mode, let totalPages):
+            if mode == .even && totalPages == 1 {
+                return "This document has no even pages (1 page total)."
+            }
+            return "No pages match '\(mode.displayName)' for this \(totalPages)-page document."
+        case .tooManySelectedPages(let limit):
+            return "Too many pages selected (maximum \(limit) pages per job)."
+        }
+    }
+}
+
+public struct ResolvedPrintPages: Sendable, Equatable {
+    /// 1-based page numbers in the exact user-specified order (before `reversePageOrder`).
+    public let oneBasedPages: [Int]
+
+    public init(oneBasedPages: [Int]) {
+        self.oneBasedPages = oneBasedPages
+    }
+
+    /// 0-based page indices in the exact user-specified order (before `reversePageOrder`).
+    public var zeroBasedIndices: [Int] {
+        oneBasedPages.map { $0 - 1 }
+    }
+
+    public var count: Int {
+        oneBasedPages.count
+    }
+
+    public var containsDuplicates: Bool {
+        Set(oneBasedPages).count != oneBasedPages.count
+    }
+
+    /// 1-based page numbers in physical submission order (applying `reversePageOrder` when > 1 page).
+    public func printOrderPages(reverse: Bool) -> [Int] {
+        (reverse && oneBasedPages.count > 1) ? Array(oneBasedPages.reversed()) : oneBasedPages
+    }
+
+    /// 0-based page indices in physical submission order (applying `reversePageOrder` when > 1 page).
+    public func printOrderIndices(reverse: Bool) -> [Int] {
+        printOrderPages(reverse: reverse).map { $0 - 1 }
+    }
+
+    public var compactSummary: String {
+        Self.formatCompact(oneBasedPages)
+    }
+
+    /// Collapses consecutive ascending or descending runs of 3+ pages into ranges (e.g. `1-5, 8, 11-13` or `5-3`).
+    public static func formatCompact(_ pages: [Int], maxItems: Int? = nil) -> String {
+        guard !pages.isEmpty else { return "—" }
+        var parts: [String] = []
+        var i = 0
+        while i < pages.count {
+            let start = pages[i]
+            var end = start
+            if i + 1 < pages.count {
+                let step = pages[i + 1] - start
+                if step == 1 || step == -1 {
+                    while i + 1 < pages.count && pages[i + 1] - pages[i] == step {
+                        i += 1
+                        end = pages[i]
+                    }
+                }
+            }
+            if start == end {
+                parts.append("\(start)")
+            } else if abs(end - start) == 1 {
+                parts.append("\(start), \(end)")
+            } else {
+                parts.append("\(start)-\(end)")
+            }
+            i += 1
+        }
+        if let maxItems, parts.count > maxItems {
+            return parts.prefix(maxItems).joined(separator: ", ") + ", …"
+        }
+        return parts.joined(separator: ", ")
+    }
+}
+
+public enum PrintPageSelectionParser {
+    /// Safety cap for repeated custom page expansions (e.g. repeating "1-100" many times).
+    public static let maxCustomExpansionCount = 500
+
+    public static func parse(_ raw: String, totalPages: Int) throws -> ResolvedPrintPages {
+        guard totalPages >= 1 else {
+            throw PrintPageSelectionError.noMatchingPagesInMode(mode: .custom, totalPages: 0)
+        }
+        let trimmedInput = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedInput.isEmpty else {
+            throw PrintPageSelectionError.emptyCustomInput
+        }
+
+        let maxAllowed = max(totalPages, maxCustomExpansionCount)
+        let rawSegments = trimmedInput.split(separator: ",", omittingEmptySubsequences: false)
+        var result: [Int] = []
+
+        for rawSegment in rawSegments {
+            let token = rawSegment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !token.isEmpty else {
+                throw PrintPageSelectionError.emptySegment
+            }
+
+            // Normalize typographic en-dash to ASCII hyphen for copy-pasted ranges.
+            let normalized = token.replacingOccurrences(of: "\u{2013}", with: "-")
+            let bounds = normalized.split(separator: "-", omittingEmptySubsequences: false)
+
+            switch bounds.count {
+            case 1:
+                let page = try parsePositiveInt(String(bounds[0]), rawToken: token)
+                guard (1...totalPages).contains(page) else {
+                    throw PrintPageSelectionError.outOfBounds(page: page, maxPage: totalPages)
+                }
+                guard result.count < maxAllowed else {
+                    throw PrintPageSelectionError.tooManySelectedPages(limit: maxAllowed)
+                }
+                result.append(page)
+
+            case 2:
+                let start = try parsePositiveInt(String(bounds[0]), rawToken: token)
+                let end = try parsePositiveInt(String(bounds[1]), rawToken: token)
+                guard (1...totalPages).contains(start) else {
+                    throw PrintPageSelectionError.outOfBounds(page: start, maxPage: totalPages)
+                }
+                guard (1...totalPages).contains(end) else {
+                    throw PrintPageSelectionError.outOfBounds(page: end, maxPage: totalPages)
+                }
+                let spanCount = abs(end - start) + 1
+                guard result.count + spanCount <= maxAllowed else {
+                    throw PrintPageSelectionError.tooManySelectedPages(limit: maxAllowed)
+                }
+                if start <= end {
+                    result.append(contentsOf: start...end)
+                } else {
+                    result.append(contentsOf: stride(from: start, through: end, by: -1))
+                }
+
+            default:
+                throw PrintPageSelectionError.invalidSyntax(token)
+            }
+        }
+
+        guard !result.isEmpty else {
+            throw PrintPageSelectionError.emptyCustomInput
+        }
+        return ResolvedPrintPages(oneBasedPages: result)
+    }
+
+    private static func parsePositiveInt(_ rawPart: String, rawToken: String) throws -> Int {
+        let part = rawPart.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !part.isEmpty,
+              part.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let value = Int(part) else {
+            throw PrintPageSelectionError.invalidSyntax(rawToken)
+        }
+        return value
+    }
+}
+
 public struct PrintJobSettings: Sendable, Codable, Hashable {
     public var mediaSize: MediaSizePreset = .letter
     public var borderless: Bool = false
@@ -687,7 +884,9 @@ public struct PrintJobSettings: Sendable, Codable, Hashable {
     public var reversePageOrder: Bool = true      // Matches MX490 Face-Up DefaultOutputOrder: Reverse
     public var useIPPS: Bool = false              // Default plaintext :631; :443 also verified live
     public var rasterFormat: RasterTransportFormat = .auto
-    public var pageRangeStart: Int? = nil         // 1-based inclusive
+    public var pageSelectionMode: PrintPageSelectionMode = .all
+    public var customPageRange: String = ""
+    public var pageRangeStart: Int? = nil         // Legacy 1-based inclusive bounds (honored when mode == .all)
     public var pageRangeEnd: Int? = nil
 
     public init() {}
@@ -699,11 +898,62 @@ public struct PrintJobSettings: Sendable, Codable, Hashable {
     public var effectiveBorderless: Bool {
         borderless && mediaSize.supportsBorderless
     }
+
+    public func resolvedPages(totalPages: Int) throws -> ResolvedPrintPages {
+        guard totalPages >= 1 else {
+            throw PrintPageSelectionError.noMatchingPagesInMode(mode: pageSelectionMode, totalPages: 0)
+        }
+        switch pageSelectionMode {
+        case .all:
+            if pageRangeStart != nil || pageRangeEnd != nil {
+                let rawStart = pageRangeStart ?? 1
+                let rawEnd = pageRangeEnd ?? totalPages
+                if rawStart < 1 || rawStart > totalPages {
+                    throw PrintPageSelectionError.outOfBounds(page: rawStart, maxPage: totalPages)
+                }
+                if rawEnd < 1 || rawEnd > totalPages {
+                    throw PrintPageSelectionError.outOfBounds(page: rawEnd, maxPage: totalPages)
+                }
+                guard rawStart <= rawEnd else {
+                    throw PrintPageSelectionError.noMatchingPagesInMode(mode: .all, totalPages: totalPages)
+                }
+                return ResolvedPrintPages(oneBasedPages: Array(rawStart...rawEnd))
+            }
+            return ResolvedPrintPages(oneBasedPages: Array(1...totalPages))
+        case .odd:
+            let odd = Array(stride(from: 1, through: totalPages, by: 2))
+            guard !odd.isEmpty else {
+                throw PrintPageSelectionError.noMatchingPagesInMode(mode: .odd, totalPages: totalPages)
+            }
+            return ResolvedPrintPages(oneBasedPages: odd)
+        case .even:
+            let even = totalPages >= 2 ? Array(stride(from: 2, through: totalPages, by: 2)) : []
+            guard !even.isEmpty else {
+                throw PrintPageSelectionError.noMatchingPagesInMode(mode: .even, totalPages: totalPages)
+            }
+            return ResolvedPrintPages(oneBasedPages: even)
+        case .custom:
+            return try PrintPageSelectionParser.parse(customPageRange, totalPages: totalPages)
+        }
+    }
+
+    public func pageSelectionError(totalPages: Int) -> PrintPageSelectionError? {
+        do {
+            _ = try resolvedPages(totalPages: totalPages)
+            return nil
+        } catch let error as PrintPageSelectionError {
+            return error
+        } catch {
+            return .invalidSyntax(customPageRange)
+        }
+    }
 }
 
 public struct PrintPreflightResult: Sendable, Hashable {
     public var formatUsed: String
     public var pageCount: Int
+    public var selectedPages: [Int]
+    public var printOrderPages: [Int]
     public var pixelWidth: Int
     public var pixelHeight: Int
     public var payloadBytes: Int
@@ -714,6 +964,8 @@ public struct PrintPreflightResult: Sendable, Hashable {
     public init(
         formatUsed: String,
         pageCount: Int,
+        selectedPages: [Int] = [],
+        printOrderPages: [Int] = [],
         pixelWidth: Int,
         pixelHeight: Int,
         payloadBytes: Int,
@@ -723,6 +975,8 @@ public struct PrintPreflightResult: Sendable, Hashable {
     ) {
         self.formatUsed = formatUsed
         self.pageCount = pageCount
+        self.selectedPages = selectedPages
+        self.printOrderPages = printOrderPages
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
         self.payloadBytes = payloadBytes

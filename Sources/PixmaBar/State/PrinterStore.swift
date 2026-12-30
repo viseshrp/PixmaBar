@@ -270,6 +270,7 @@ public final class PrinterStore {
     public var printSource: PrintDocumentSource?
     public var printSettings: PrintJobSettings = PrintJobSettings()
     public var printPreviewPageIndex: Int = 0
+    public var printPreviewSequenceIndex: Int = 0
     public var printTotalPages: Int = 0
     public var printPreviewImage: NSImage?
     public var isRenderingPreview: Bool = false
@@ -281,6 +282,39 @@ public final class PrinterStore {
     }
     public var printStatusBanner: String?
     public var lastSubmittedJobID: Int?
+
+    public var resolvedPrintPagesResult: Result<ResolvedPrintPages, PrintPageSelectionError> {
+        guard printSource != nil else {
+            return .success(ResolvedPrintPages(oneBasedPages: []))
+        }
+        let total = max(1, printTotalPages)
+        do {
+            return .success(try effectivePrintSettings.resolvedPages(totalPages: total))
+        } catch let error as PrintPageSelectionError {
+            return .failure(error)
+        } catch {
+            return .failure(.invalidSyntax(effectivePrintSettings.customPageRange))
+        }
+    }
+
+    public var selectedPrintPages: [Int] {
+        guard printSource != nil, case .success(let resolved) = resolvedPrintPagesResult else { return [] }
+        return resolved.oneBasedPages
+    }
+
+    public var selectedPrintOrderPages: [Int] {
+        guard printSource != nil, case .success(let resolved) = resolvedPrintPagesResult else { return [] }
+        return resolved.printOrderPages(reverse: effectivePrintSettings.reversePageOrder)
+    }
+
+    public var printSelectionError: PrintPageSelectionError? {
+        guard printSource != nil, case .failure(let err) = resolvedPrintPagesResult else { return nil }
+        return err
+    }
+
+    public var printSelectionErrorMessage: String? {
+        printSelectionError?.localizedDescription
+    }
 
     // MARK: - Scan Studio State
     public var scanSettings: ScanJobSettings = ScanJobSettings()
@@ -375,8 +409,21 @@ public final class PrinterStore {
     @ObservationIgnored private var hasFetchedIconForHost: String?
     @ObservationIgnored private var printPreviewTask: Task<Void, Never>?
     @ObservationIgnored private var currentPreviewMaxHeight: Int = 2400
+    @ObservationIgnored private var lastRenderedPreviewKey: PrintPreviewRenderKey?
     @ObservationIgnored private var timedScanTask: Task<Void, Never>?
     @ObservationIgnored private var timedScanActivity: NSObjectProtocol?
+
+    private struct PrintPreviewRenderKey: Equatable {
+        let sourceName: String
+        let pageIndex: Int
+        let mediaSize: MediaSizePreset
+        let effectiveBorderless: Bool
+        let mediaType: PrintMediaType
+        let colorMode: PrintColorMode
+        let quality: PrintQuality
+        let scaling: PrintScalingMode
+        let maxPixelHeight: Int
+    }
 
     public init() {
         self.showAdvancedFeatures = UserDefaults.standard.bool(forKey: "pixmabar.showAdvanced")
@@ -1655,9 +1702,13 @@ public final class PrinterStore {
         let src = PrintDocumentSource.from(url: url)
         printSource = src
         printPreviewPageIndex = 0
+        printPreviewSequenceIndex = 0
         printTotalPages = max(1, DocumentRasterizer.pageCount(for: src))
-        printSettings.pageRangeStart = 1
-        printSettings.pageRangeEnd = printTotalPages
+        printSettings.pageSelectionMode = .all
+        printSettings.customPageRange = ""
+        printSettings.pageRangeStart = nil
+        printSettings.pageRangeEnd = nil
+        lastRenderedPreviewKey = nil
         preflightResult = nil
         printStatusBanner = nil
         updatePrintPreview()
@@ -1671,9 +1722,13 @@ public final class PrinterStore {
         let src = PrintDocumentSource.rawImageData(jpegData, suggestedName: "Scanned Page \(page.pageNumber).jpg")
         printSource = src
         printPreviewPageIndex = 0
+        printPreviewSequenceIndex = 0
         printTotalPages = 1
-        printSettings.pageRangeStart = 1
-        printSettings.pageRangeEnd = 1
+        printSettings.pageSelectionMode = .all
+        printSettings.customPageRange = ""
+        printSettings.pageRangeStart = nil
+        printSettings.pageRangeEnd = nil
+        lastRenderedPreviewKey = nil
         preflightResult = nil
         printStatusBanner = "Loaded Scanned Page \(page.pageNumber) into Print Studio."
         selectedTab = .print
@@ -1705,15 +1760,72 @@ public final class PrinterStore {
         }
     }
 
+    public func stepPrintPreviewSequence(by delta: Int) {
+        let pages = selectedPrintPages
+        guard !pages.isEmpty else { return }
+        let clampedSeq = max(0, min(printPreviewSequenceIndex + delta, pages.count - 1))
+        printPreviewSequenceIndex = clampedSeq
+        printPreviewPageIndex = max(0, min(pages[clampedSeq] - 1, max(0, printTotalPages - 1)))
+        updatePrintPreview()
+    }
+
+    public func handlePrintSettingsChanged(from oldSettings: PrintJobSettings, to newSettings: PrintJobSettings) {
+        preflightResult = nil
+
+        let selectionChanged =
+            oldSettings.pageSelectionMode != newSettings.pageSelectionMode ||
+            oldSettings.customPageRange != newSettings.customPageRange ||
+            oldSettings.pageRangeStart != newSettings.pageRangeStart ||
+            oldSettings.pageRangeEnd != newSettings.pageRangeEnd
+
+        let appearanceChanged =
+            oldSettings.mediaSize != newSettings.mediaSize ||
+            oldSettings.effectiveBorderless != newSettings.effectiveBorderless ||
+            oldSettings.mediaType != newSettings.mediaType ||
+            oldSettings.colorMode != newSettings.colorMode ||
+            oldSettings.quality != newSettings.quality ||
+            oldSettings.scaling != newSettings.scaling
+
+        if selectionChanged {
+            if case .success(let resolved) = resolvedPrintPagesResult,
+               let firstPage = resolved.oneBasedPages.first {
+                printPreviewSequenceIndex = 0
+                printPreviewPageIndex = max(0, min(firstPage - 1, max(0, printTotalPages - 1)))
+                updatePrintPreview()
+            } else if appearanceChanged {
+                updatePrintPreview()
+            }
+        } else if appearanceChanged {
+            updatePrintPreview()
+        }
+    }
+
     public func updatePrintPreview(maxPixelHeight: Int = 2400) {
-        printPreviewTask?.cancel()
         guard let source = printSource else {
+            printPreviewTask?.cancel()
+            lastRenderedPreviewKey = nil
             printPreviewImage = nil
             isRenderingPreview = false
             return
         }
         let pageIdx = max(0, min(printPreviewPageIndex, max(0, printTotalPages - 1)))
         let settingsSnapshot = effectivePrintSettings
+        let renderKey = PrintPreviewRenderKey(
+            sourceName: source.displayName,
+            pageIndex: pageIdx,
+            mediaSize: settingsSnapshot.mediaSize,
+            effectiveBorderless: settingsSnapshot.effectiveBorderless,
+            mediaType: settingsSnapshot.mediaType,
+            colorMode: settingsSnapshot.colorMode,
+            quality: settingsSnapshot.quality,
+            scaling: settingsSnapshot.scaling,
+            maxPixelHeight: maxPixelHeight
+        )
+        if lastRenderedPreviewKey == renderKey && printPreviewImage != nil {
+            return
+        }
+
+        printPreviewTask?.cancel()
         currentPreviewMaxHeight = maxPixelHeight
         isRenderingPreview = true
 
@@ -1729,6 +1841,7 @@ public final class PrinterStore {
                 guard let self, !Task.isCancelled else { return }
                 self.isRenderingPreview = false
                 if let cg = rendered {
+                    self.lastRenderedPreviewKey = renderKey
                     self.printPreviewImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
                 }
             }
@@ -1745,11 +1858,20 @@ public final class PrinterStore {
     /// 100% NON-DESTRUCTIVE dry-run: rasterizes locally + calls IPP `Validate-Job` without printing!
     public func runPrintPreflight() async {
         guard let printer = selectedPrinter, let source = printSource else { return }
+        let settings = effectivePrintSettings
+        let total = max(1, printTotalPages)
+        do {
+            _ = try settings.resolvedPages(totalPages: total)
+        } catch {
+            preflightResult = nil
+            printStatusBanner = "Preflight error: \(error.localizedDescription)"
+            return
+        }
+
         isPreflightingPrint = true
         printStatusBanner = nil
         defer { isPreflightingPrint = false }
 
-        let settings = effectivePrintSettings
         do {
             let payload = try await Task.detached(priority: .userInitiated) {
                 try DocumentRasterizer.buildPrintPayload(source: source, settings: settings)
@@ -1776,6 +1898,8 @@ public final class PrinterStore {
             preflightResult = PrintPreflightResult(
                 formatUsed: payload.mimeType,
                 pageCount: payload.pageCount,
+                selectedPages: payload.selectedPages,
+                printOrderPages: payload.printOrderPages,
                 pixelWidth: payload.pixelWidth,
                 pixelHeight: payload.pixelHeight,
                 payloadBytes: payload.data.count,
@@ -1783,7 +1907,13 @@ public final class PrinterStore {
                 ippValidationMessage: resp.statusDescription,
                 warnings: warnings
             )
-            printStatusBanner = "Preflight passed (\(payload.mimeType), \(payload.pageCount)p, \(ByteCountFormatter.string(fromByteCount: Int64(payload.data.count), countStyle: .file)))."
+            let byteSummary = ByteCountFormatter.string(fromByteCount: Int64(payload.data.count), countStyle: .file)
+            if settings.pageSelectionMode == .all && payload.selectedPages.count == total {
+                printStatusBanner = "Preflight passed (\(payload.mimeType), \(payload.pageCount)p, \(byteSummary))."
+            } else {
+                let seq = ResolvedPrintPages.formatCompact(payload.selectedPages, maxItems: 8)
+                printStatusBanner = "Preflight passed (\(payload.mimeType), \(payload.pageCount)p [\(seq)], \(byteSummary))."
+            }
         } catch {
             printStatusBanner = "Preflight error: \(error.localizedDescription)"
         }
@@ -1792,12 +1922,20 @@ public final class PrinterStore {
     /// Executes physical print ONLY after user clicks explicit "Confirm & Print" inside the modal sheet.
     public func executeConfirmedPrint() async {
         guard let printer = selectedPrinter, let source = printSource else { return }
+        let settings = effectivePrintSettings
+        do {
+            _ = try settings.resolvedPages(totalPages: max(1, printTotalPages))
+        } catch {
+            showPrintConfirmSheet = false
+            printStatusBanner = "Print failed: \(error.localizedDescription)"
+            return
+        }
+
         showPrintConfirmSheet = false
         isSubmittingPrint = true
         printStatusBanner = "Rasterizing \(source.displayName) at 600 DPI…"
         defer { isSubmittingPrint = false }
 
-        let settings = effectivePrintSettings
         do {
             let payload = try await Task.detached(priority: .userInitiated) {
                 try DocumentRasterizer.buildPrintPayload(source: source, settings: settings)
@@ -1821,7 +1959,13 @@ public final class PrinterStore {
                 useTLS: settings.useIPPS
             )
             if sendResp.isSuccess {
-                printStatusBanner = "Sent Job #\(created.jobID) (\(payload.pageCount) page\(payload.pageCount == 1 ? "" : "s"))."
+                let pageLabel = "\(payload.pageCount) page\(payload.pageCount == 1 ? "" : "s")"
+                if settings.pageSelectionMode == .all {
+                    printStatusBanner = "Sent Job #\(created.jobID) (\(pageLabel))."
+                } else {
+                    let seq = ResolvedPrintPages.formatCompact(payload.selectedPages, maxItems: 8)
+                    printStatusBanner = "Sent Job #\(created.jobID) (\(pageLabel): \(seq))."
+                }
                 let now = Date()
                 let rec = UsageJobRecord(
                     id: "direct:\(currentPrinterKey):\(created.jobID):\(Int(now.timeIntervalSince1970))",
