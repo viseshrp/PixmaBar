@@ -1060,4 +1060,120 @@ struct ScanImageProcessorTests {
         let halfSize = (try? Data(contentsOf: halfPDF).count) ?? 0
         #expect(halfSize > 0 && halfSize < fullSize)
     }
+
+    @Test("Multi-page joint export & stitching combines every page's independent edits and per-page live zooms")
+    func testMultiPageCombinedSettingsAndPerPageZooms() throws {
+        let jpeg1 = try Self.makeSyntheticDocumentJPEG(width: 200, height: 300)
+        let jpeg2 = try Self.makeSyntheticDocumentJPEG(width: 200, height: 300)
+
+        // Page 1: Grayscale, rotated 90° (300x200), brightness +0.10, zoomed IN 200% (crops to 150x100)
+        let rect1 = CGRect(x: 0, y: 0, width: 300, height: 200)
+        let page1 = ScannedPage(
+            pageNumber: 1,
+            rawJPEGData: jpeg1,
+            dpi: 300,
+            rotationDegrees: 90,
+            postColorMode: .grayscale,
+            filterIntensity: 4,
+            brightness: 0.10,
+            viewportState: ScanViewportState(
+                zoomScale: 2.0,
+                panX: 0,
+                panY: 0,
+                fittedRect: rect1,
+                availableRect: rect1,
+                canvasBounds: rect1
+            )
+        )
+
+        // Page 2: B/W, straighten +2°, zoomed OUT 50% (keeps 200x300 page with white margins around shrunk scan)
+        let rect2 = CGRect(x: 0, y: 0, width: 200, height: 300)
+        let page2 = ScannedPage(
+            pageNumber: 2,
+            rawJPEGData: jpeg2,
+            dpi: 300,
+            straightenDegrees: 2.0,
+            postColorMode: .documentBW,
+            filterIntensity: 2,
+            viewportState: ScanViewportState(
+                zoomScale: 0.5,
+                panX: 0,
+                panY: 0,
+                fittedRect: rect2,
+                availableRect: rect2,
+                canvasBounds: rect2
+            )
+        )
+
+        let pages = [page1, page2]
+        let desc = ScanImageProcessor.estimatedOutputDescription(
+            for: pages,
+            format: .png,
+            stitchAsSingleDocument: true,
+            outputScale: 1.0,
+            applyLiveZoom: true
+        )
+        #expect(desc == "200 × 400 px (stitched)")
+
+        let summary = ScanImageProcessor.combinedSettingsSummary(for: pages, includeLiveZoom: true)
+        #expect(summary.contains("P1"))
+        #expect(summary.contains("90°"))
+        #expect(summary.contains("200% zoom"))
+        #expect(summary.contains("P2"))
+        #expect(summary.contains("50% zoom"))
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pixmabar_combined_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 1. Stitched single PNG combines Page 1 (150x100) + Page 2 (200x300 with white margins) -> 200x400
+        let stitchedPNG = tmpDir.appendingPathComponent("joint.png")
+        try ScanImageProcessor.exportPages(
+            pages,
+            format: .png,
+            stitchAsSingleDocument: true,
+            outputScale: 1.0,
+            applyLiveZoom: true,
+            to: stitchedPNG
+        )
+        let img = CGImageSourceCreateWithURL(stitchedPNG as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+        #expect(img?.width == 200)
+        #expect(img?.height == 400)
+
+        // Verify Page 2's bottom-left margin corner in the stitched PNG is pure white
+        if let cg = img {
+            var pixel = [UInt8](repeating: 0, count: 4)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            if let ctx = CGContext(
+                data: &pixel,
+                width: 1,
+                height: 1,
+                bitsPerComponent: 8,
+                bytesPerRow: 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 200, height: 400))
+                #expect(pixel[0] >= 250 && pixel[1] >= 250 && pixel[2] >= 250)
+            }
+        }
+
+        // 2. Stitched multi-page PDF preserves BOTH pages' independent framing, orientation, and zoom
+        let jointPDF = tmpDir.appendingPathComponent("joint.pdf")
+        try ScanImageProcessor.exportPages(
+            pages,
+            format: .pdf,
+            stitchAsSingleDocument: true,
+            outputScale: 0.5,
+            applyLiveZoom: true,
+            to: jointPDF
+        )
+        let pdf = PDFDocument(url: jointPDF)
+        #expect(pdf?.pageCount == 2)
+        if let p0 = pdf?.page(at: 0)?.bounds(for: .mediaBox),
+           let p1 = pdf?.page(at: 1)?.bounds(for: .mediaBox) {
+            #expect(p0.width > p0.height) // Page 1: rotated 90° + zoomed 200% (150x100 landscape)
+            #expect(p1.height > p1.width) // Page 2: portrait 200x300 with 50% white margins
+        }
+    }
 }

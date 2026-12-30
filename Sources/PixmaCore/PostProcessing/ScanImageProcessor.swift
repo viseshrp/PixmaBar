@@ -527,43 +527,116 @@ public enum ScanImageProcessor {
         return ctx.makeImage()
     }
 
+    /// Resolves an array of scanned pages for export, optionally applying every page's live canvas zoom & pan.
+    public static func resolvePagesForExport(_ pages: [ScannedPage], applyLiveZoom: Bool) -> [ScannedPage] {
+        guard applyLiveZoom else { return pages }
+        return pages.map { $0.withLiveZoomApplied() }
+    }
+
     /// Fast header-only estimate of the exported pixel dimensions for UI previews without decoding full bitmaps.
     public static func estimatedOutputPixels(
         for pages: [ScannedPage],
         format: ScanExportFormat,
         stitchAsSingleDocument: Bool,
-        outputScale: Double = 1.0
+        outputScale: Double = 1.0,
+        applyLiveZoom: Bool = false
     ) -> (width: Int, height: Int)? {
-        guard !pages.isEmpty else { return nil }
+        let resolved = resolvePagesForExport(pages, applyLiveZoom: applyLiveZoom)
+        guard !resolved.isEmpty else { return nil }
         let clampedScale = max(0.1, min(4.0, outputScale))
 
-        func pagePixels(_ page: ScannedPage) -> (width: Int, height: Int)? {
-            guard let src = CGImageSourceCreateWithData(page.rawJPEGData as CFData, nil),
-                  let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-                  let rawW = props[kCGImagePropertyPixelWidth] as? Int,
-                  let rawH = props[kCGImagePropertyPixelHeight] as? Int,
-                  rawW > 0, rawH > 0 else {
-                return nil
-            }
-            let rot = ((page.rotationDegrees % 360) + 360) % 360
-            let orientedW = (rot == 90 || rot == 270) ? rawH : rawW
-            let orientedH = (rot == 90 || rot == 270) ? rawW : rawH
-            let croppedW = page.cropRect.isFullImage ? Double(orientedW) : Double(orientedW) * page.cropRect.width
-            let croppedH = page.cropRect.isFullImage ? Double(orientedH) : Double(orientedH) * page.cropRect.height
-            return (
-                max(1, Int((croppedW * clampedScale).rounded())),
-                max(1, Int((croppedH * clampedScale).rounded()))
-            )
-        }
+        let dims = resolved.compactMap { pageOutputPixels($0, outputScale: clampedScale) }
+        guard !dims.isEmpty else { return nil }
 
-        if pages.count > 1 && stitchAsSingleDocument && format != .pdf {
-            let dims = pages.compactMap(pagePixels)
-            guard !dims.isEmpty else { return nil }
+        if resolved.count > 1 && stitchAsSingleDocument && format != .pdf {
             let maxW = dims.map(\.width).max() ?? 0
             let totalH = dims.reduce(0) { $0 + $1.height }
             return (maxW, totalH)
         }
-        return pagePixels(pages[0])
+        return dims[0]
+    }
+
+    /// Human-readable output dimension summary covering single-page, stitched multi-page image,
+    /// and multi-page PDF exports (including per-page dimension differences after cropping/zooming).
+    public static func estimatedOutputDescription(
+        for pages: [ScannedPage],
+        format: ScanExportFormat,
+        stitchAsSingleDocument: Bool,
+        outputScale: Double = 1.0,
+        applyLiveZoom: Bool = false
+    ) -> String {
+        let resolved = resolvePagesForExport(pages, applyLiveZoom: applyLiveZoom)
+        guard !resolved.isEmpty else { return "" }
+        let clampedScale = max(0.1, min(4.0, outputScale))
+        let dims = resolved.compactMap { pageOutputPixels($0, outputScale: clampedScale) }
+        guard !dims.isEmpty else { return "" }
+
+        if resolved.count == 1 {
+            return "\(dims[0].width) × \(dims[0].height) px"
+        }
+
+        if stitchAsSingleDocument && format != .pdf {
+            let maxW = dims.map(\.width).max() ?? 0
+            let totalH = dims.reduce(0) { $0 + $1.height }
+            return "\(maxW) × \(totalH) px (stitched)"
+        }
+
+        let allSame = dims.allSatisfy { $0.width == dims[0].width && $0.height == dims[0].height }
+        if allSame {
+            return "\(dims[0].width) × \(dims[0].height) px (\(dims.count) pages)"
+        }
+        if dims.count == 2 {
+            return "P1: \(dims[0].width)×\(dims[0].height) · P2: \(dims[1].width)×\(dims[1].height) px"
+        }
+        let maxW = dims.map(\.width).max() ?? 0
+        let maxH = dims.map(\.height).max() ?? 0
+        return "\(dims.count) pages · up to \(maxW) × \(maxH) px"
+    }
+
+    /// Concise per-page summary of all active edits (filter, rotation, straighten, crop, page scale, live zoom)
+    /// combined during multi-page export.
+    public static func combinedSettingsSummary(
+        for pages: [ScannedPage],
+        includeLiveZoom: Bool
+    ) -> String {
+        guard !pages.isEmpty else { return "" }
+        let parts: [String] = pages.prefix(4).map { page in
+            var tags: [String] = [page.postColorMode.shortLabel]
+            let rot = ((page.rotationDegrees % 360) + 360) % 360
+            if rot != 0 { tags.append("\(rot)°") }
+            if abs(page.straightenDegrees) > 0.1 {
+                tags.append(String(format: "%+.1f°", page.straightenDegrees))
+            }
+            if !page.cropRect.isFullImage { tags.append("Cropped") }
+            if page.contentScale < 0.999 {
+                tags.append("\(Int((page.contentScale * 100).rounded()))% scale")
+            }
+            if includeLiveZoom && page.viewportState.isZoomed {
+                tags.append("\(page.viewportState.zoomPercent)% zoom")
+            }
+            return "P\(page.pageNumber) (\(tags.joined(separator: " · ")))"
+        }
+        let suffix = pages.count > 4 ? " + \(pages.count - 4) more" : ""
+        return parts.joined(separator: " · ") + suffix
+    }
+
+    private static func pageOutputPixels(_ page: ScannedPage, outputScale: Double) -> (width: Int, height: Int)? {
+        guard let src = CGImageSourceCreateWithData(page.rawJPEGData as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let rawW = props[kCGImagePropertyPixelWidth] as? Int,
+              let rawH = props[kCGImagePropertyPixelHeight] as? Int,
+              rawW > 0, rawH > 0 else {
+            return nil
+        }
+        let rot = ((page.rotationDegrees % 360) + 360) % 360
+        let orientedW = (rot == 90 || rot == 270) ? rawH : rawW
+        let orientedH = (rot == 90 || rot == 270) ? rawW : rawH
+        let croppedW = page.cropRect.isFullImage ? Double(orientedW) : Double(orientedW) * page.cropRect.width
+        let croppedH = page.cropRect.isFullImage ? Double(orientedH) : Double(orientedH) * page.cropRect.height
+        return (
+            max(1, Int((croppedW * outputScale).rounded())),
+            max(1, Int((croppedH * outputScale).rounded()))
+        )
     }
 
     /// Vertically stitches multiple processed pages into one continuous high-resolution `CGImage`
@@ -571,10 +644,12 @@ public enum ScanImageProcessor {
     public static func stitchPagesVertically(
         _ pages: [ScannedPage],
         spacingPx: Int = 0,
-        outputScale: Double = 1.0
+        outputScale: Double = 1.0,
+        applyLiveZoom: Bool = false
     ) -> CGImage? {
+        let resolved = resolvePagesForExport(pages, applyLiveZoom: applyLiveZoom)
         let clampedScale = max(0.1, min(4.0, outputScale))
-        let rendered: [CGImage] = pages.compactMap { page in
+        let rendered: [CGImage] = resolved.compactMap { page in
             guard let cg = renderProcessedCGImage(for: page) else { return nil }
             return resizeCGImage(cg, scale: clampedScale) ?? cg
         }
@@ -618,19 +693,21 @@ public enum ScanImageProcessor {
         format: ScanExportFormat,
         stitchAsSingleDocument: Bool = true,
         outputScale: Double = 1.0,
+        applyLiveZoom: Bool = false,
         to destinationURL: URL
     ) throws {
-        guard !pages.isEmpty else { return }
+        let resolvedPages = resolvePagesForExport(pages, applyLiveZoom: applyLiveZoom)
+        guard !resolvedPages.isEmpty else { return }
         let clampedScale = max(0.1, min(4.0, outputScale))
 
         switch format {
         case .pdf:
-            if stitchAsSingleDocument || pages.count == 1 {
-                try writePDF(pages: pages, outputScale: clampedScale, to: destinationURL)
+            if stitchAsSingleDocument || resolvedPages.count == 1 {
+                try writePDF(pages: resolvedPages, outputScale: clampedScale, to: destinationURL)
             } else {
                 let base = destinationURL.deletingPathExtension().lastPathComponent
                 let dir = destinationURL.deletingLastPathComponent()
-                for (i, page) in pages.enumerated() {
+                for (i, page) in resolvedPages.enumerated() {
                     let target = dir.appendingPathComponent("\(base)-\(i + 1).pdf")
                     try writePDF(pages: [page], outputScale: clampedScale, to: target)
                 }
@@ -643,16 +720,16 @@ public enum ScanImageProcessor {
             case .tiff: .tiff
             case .pdf: .pdf
             }
-            if pages.count == 1 {
-                guard let raw = renderProcessedCGImage(for: pages[0]),
+            if resolvedPages.count == 1 {
+                guard let raw = renderProcessedCGImage(for: resolvedPages[0]),
                       let cg = resizeCGImage(raw, scale: clampedScale) else { return }
-                let effectiveDPI = max(72, Int((Double(pages[0].dpi) * clampedScale).rounded()))
+                let effectiveDPI = max(72, Int((Double(resolvedPages[0].dpi) * clampedScale).rounded()))
                 try writeSingleImage(cg, dpi: effectiveDPI, type: utType, to: destinationURL)
             } else if stitchAsSingleDocument {
-                guard let stitched = stitchPagesVertically(pages, outputScale: clampedScale) else {
-                    throw RasterizerError.failedToLoadDocument("Could not stitch \(pages.count) pages into a single image")
+                guard let stitched = stitchPagesVertically(resolvedPages, outputScale: clampedScale) else {
+                    throw RasterizerError.failedToLoadDocument("Could not stitch \(resolvedPages.count) pages into a single image")
                 }
-                let baseDPI = pages.map(\.dpi).max() ?? 300
+                let baseDPI = resolvedPages.map(\.dpi).max() ?? 300
                 let effectiveDPI = max(72, Int((Double(baseDPI) * clampedScale).rounded()))
                 try writeSingleImage(stitched, dpi: effectiveDPI, type: utType, to: destinationURL)
             } else {
@@ -660,7 +737,7 @@ public enum ScanImageProcessor {
                 let base = destinationURL.deletingPathExtension().lastPathComponent
                 let dir = destinationURL.deletingLastPathComponent()
                 let ext = format.fileExtension
-                for (i, page) in pages.enumerated() {
+                for (i, page) in resolvedPages.enumerated() {
                     guard let raw = renderProcessedCGImage(for: page),
                           let cg = resizeCGImage(raw, scale: clampedScale) else { continue }
                     let target = dir.appendingPathComponent("\(base)-\(i + 1).\(ext)")

@@ -901,6 +901,73 @@ public struct ScanJobSettings: Sendable, Codable, Hashable {
     }
 }
 
+/// Per-page live canvas zoom & pan state so every page remembers its framing across page/tab switches
+/// and can be combined cleanly during multi-page export, stitching, and printing.
+public struct ScanViewportState: Sendable, Codable, Hashable {
+    public var zoomScale: Double
+    public var panX: Double
+    public var panY: Double
+    public var fittedX: Double
+    public var fittedY: Double
+    public var fittedW: Double
+    public var fittedH: Double
+    public var availX: Double
+    public var availY: Double
+    public var availW: Double
+    public var availH: Double
+    public var boundsW: Double
+    public var boundsH: Double
+
+    public static let identity = ScanViewportState()
+
+    public init(
+        zoomScale: Double = 1.0,
+        panX: Double = 0.0,
+        panY: Double = 0.0,
+        fittedRect: CGRect = .zero,
+        availableRect: CGRect = .zero,
+        canvasBounds: CGRect = .zero
+    ) {
+        self.zoomScale = zoomScale
+        self.panX = panX
+        self.panY = panY
+        self.fittedX = Double(fittedRect.origin.x)
+        self.fittedY = Double(fittedRect.origin.y)
+        self.fittedW = Double(fittedRect.size.width)
+        self.fittedH = Double(fittedRect.size.height)
+        self.availX = Double(availableRect.origin.x)
+        self.availY = Double(availableRect.origin.y)
+        self.availW = Double(availableRect.size.width)
+        self.availH = Double(availableRect.size.height)
+        self.boundsW = Double(canvasBounds.size.width)
+        self.boundsH = Double(canvasBounds.size.height)
+    }
+
+    public var isZoomed: Bool {
+        abs(zoomScale - 1.0) > 0.02
+    }
+
+    public var zoomPercent: Int {
+        Int((zoomScale * 100.0).rounded())
+    }
+
+    public var panOffset: CGSize {
+        CGSize(width: panX, height: panY)
+    }
+
+    public var fittedRect: CGRect {
+        CGRect(x: fittedX, y: fittedY, width: fittedW, height: fittedH)
+    }
+
+    public var availableRect: CGRect {
+        CGRect(x: availX, y: availY, width: availW, height: availH)
+    }
+
+    public var canvasBounds: CGRect {
+        CGRect(x: 0, y: 0, width: boundsW, height: boundsH)
+    }
+}
+
 public struct ScannedPage: Identifiable, Sendable, Hashable {
     public let id: UUID
     public var pageNumber: Int
@@ -915,6 +982,7 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
     public var sharpness: Double         // 0.0 ... 1.5
     public var cropRect: ScanCropRect
     public var contentScale: Double      // 0.25 ... 1.0 (1.0 = full page, <1.0 = centered on white page with margins)
+    public var viewportState: ScanViewportState
     public var acquiredAt: Date
 
     public init(
@@ -931,6 +999,7 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
         sharpness: Double = 0.0,
         cropRect: ScanCropRect = .full,
         contentScale: Double = 1.0,
+        viewportState: ScanViewportState = .identity,
         acquiredAt: Date = Date()
     ) {
         self.id = id
@@ -946,7 +1015,33 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
         self.sharpness = sharpness
         self.cropRect = cropRect.clamped()
         self.contentScale = max(0.25, min(1.0, contentScale))
+        self.viewportState = viewportState
         self.acquiredAt = acquiredAt
+    }
+
+    /// Returns a copy of this page with its live canvas zoom & pan baked into `cropRect` / `contentScale`
+    /// (preserving rotation, straighten, filter, intensity, brightness, contrast, sharpness, and DPI).
+    public func withLiveZoomApplied() -> ScannedPage {
+        guard viewportState.isZoomed else { return self }
+        let fitted = viewportState.fittedW > 1
+            ? viewportState.fittedRect
+            : CGRect(x: 0, y: 0, width: 400, height: 500)
+        let available = viewportState.availW > 1 ? viewportState.availableRect : fitted
+        let bounds = viewportState.boundsW > 1 ? viewportState.canvasBounds : available
+        let framing = ScanCanvasZoom.appliedFraming(
+            cropRect: cropRect,
+            contentScale: contentScale,
+            zoomScale: CGFloat(viewportState.zoomScale),
+            panOffset: viewportState.panOffset,
+            fittedRect: fitted,
+            availableRect: available,
+            canvasBounds: bounds
+        )
+        var copy = self
+        copy.cropRect = framing.cropRect
+        copy.contentScale = framing.contentScale
+        copy.viewportState = .identity
+        return copy
     }
 
     public mutating func resetEnhancements() {
@@ -959,6 +1054,7 @@ public struct ScannedPage: Identifiable, Sendable, Hashable {
         sharpness = 0.0
         cropRect = .full
         contentScale = 1.0
+        viewportState = .identity
     }
 }
 

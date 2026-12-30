@@ -15,8 +15,6 @@ public struct ScanStudioView: View {
     @State private var exportBanner: String?
     @State private var isCropping: Bool = false
     @State private var isAutoCropping: Bool = false
-    @State private var zoomScale: CGFloat = 1.0
-    @State private var panOffset: CGSize = .zero
     @State private var panDragStart: CGSize? = nil
     @State private var lastCanvasFittedRect: CGRect = .zero
     @State private var lastCanvasAvailableRect: CGRect = .zero
@@ -45,8 +43,28 @@ public struct ScanStudioView: View {
         )
     }
 
+    private var currentViewport: ScanViewportState {
+        selectedPage?.viewportState ?? .identity
+    }
+
+    private var zoomScale: CGFloat {
+        CGFloat(currentViewport.zoomScale)
+    }
+
+    private var panOffset: CGSize {
+        currentViewport.panOffset
+    }
+
+    private var zoomedPages: [ScannedPage] {
+        store.scannedPages.filter(\.viewportState.isZoomed)
+    }
+
     private var isZoomedFramingActive: Bool {
-        !isCropping && abs(zoomScale - 1.0) > 0.02
+        !isCropping && currentViewport.isZoomed
+    }
+
+    private var hasAnyZoomedPage: Bool {
+        !isCropping && !zoomedPages.isEmpty
     }
 
     public init(store: PrinterStore) {
@@ -90,7 +108,7 @@ public struct ScanStudioView: View {
         }
         .onChange(of: store.selectedScannedPageID) { _, _ in
             isCropping = false
-            resetZoom()
+            panDragStart = nil
         }
     }
 
@@ -204,7 +222,13 @@ public struct ScanStudioView: View {
                                     guard !isCropping else { return }
                                     withAnimation(.easeInOut(duration: 0.16)) {
                                         if abs(zoomScale - 1.0) < 0.05 {
-                                            applyZoom(to: 2.0, around: nil, fittedRect: fittedRect, viewportSize: availableRect.size)
+                                            applyZoom(
+                                                to: 2.0,
+                                                around: nil,
+                                                fittedRect: fittedRect,
+                                                availableRect: availableRect,
+                                                canvasBounds: CGRect(origin: .zero, size: canvasGeo.size)
+                                            )
                                         } else {
                                             resetZoom()
                                         }
@@ -235,11 +259,18 @@ public struct ScanStudioView: View {
                                         width: start.width + value.translation.width,
                                         height: start.height + value.translation.height
                                     )
-                                    panOffset = ScanCanvasZoom.clampPan(
+                                    let clamped = ScanCanvasZoom.clampPan(
                                         proposed,
                                         fittedSize: fittedRect.size,
                                         scale: zoomScale,
                                         viewportSize: availableRect.size
+                                    )
+                                    updateSelectedPageViewport(
+                                        scale: zoomScale,
+                                        pan: clamped,
+                                        fittedRect: fittedRect,
+                                        availableRect: availableRect,
+                                        canvasBounds: CGRect(origin: .zero, size: canvasGeo.size)
                                     )
                                 }
                                 .onEnded { _ in
@@ -254,7 +285,8 @@ public struct ScanStudioView: View {
                                         to: zoomScale * factor,
                                         around: cursorPt,
                                         fittedRect: fittedRect,
-                                        viewportSize: availableRect.size
+                                        availableRect: availableRect,
+                                        canvasBounds: CGRect(origin: .zero, size: canvasGeo.size)
                                     )
                                 },
                                 onZoomIn: {
@@ -263,7 +295,8 @@ public struct ScanStudioView: View {
                                             to: ScanCanvasZoom.zoomIn(from: zoomScale),
                                             around: nil,
                                             fittedRect: fittedRect,
-                                            viewportSize: availableRect.size
+                                            availableRect: availableRect,
+                                            canvasBounds: CGRect(origin: .zero, size: canvasGeo.size)
                                         )
                                     }
                                 },
@@ -273,7 +306,8 @@ public struct ScanStudioView: View {
                                             to: ScanCanvasZoom.zoomOut(from: zoomScale),
                                             around: nil,
                                             fittedRect: fittedRect,
-                                            viewportSize: availableRect.size
+                                            availableRect: availableRect,
+                                            canvasBounds: CGRect(origin: .zero, size: canvasGeo.size)
                                         )
                                     }
                                 },
@@ -288,21 +322,25 @@ public struct ScanStudioView: View {
                             )
                         )
                         .onAppear {
-                            lastCanvasFittedRect = fittedRect
-                            lastCanvasAvailableRect = availableRect
-                            lastCanvasViewportSize = availableRect.size
-                            lastCanvasBounds = CGRect(origin: .zero, size: canvasGeo.size)
+                            syncCanvasGeometry(
+                                fittedRect: fittedRect,
+                                availableRect: availableRect,
+                                canvasBounds: CGRect(origin: .zero, size: canvasGeo.size)
+                            )
                         }
                         .onChange(of: fittedRect) { _, newRect in
-                            lastCanvasFittedRect = newRect
-                            lastCanvasAvailableRect = availableRect
-                            lastCanvasViewportSize = availableRect.size
-                            lastCanvasBounds = CGRect(origin: .zero, size: canvasGeo.size)
+                            syncCanvasGeometry(
+                                fittedRect: newRect,
+                                availableRect: availableRect,
+                                canvasBounds: CGRect(origin: .zero, size: canvasGeo.size)
+                            )
                         }
                         .onChange(of: canvasGeo.size) { _, newSize in
-                            lastCanvasAvailableRect = availableRect
-                            lastCanvasViewportSize = availableRect.size
-                            lastCanvasBounds = CGRect(origin: .zero, size: newSize)
+                            syncCanvasGeometry(
+                                fittedRect: fittedRect,
+                                availableRect: availableRect,
+                                canvasBounds: CGRect(origin: .zero, size: newSize)
+                            )
                         }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -319,7 +357,8 @@ public struct ScanStudioView: View {
                                             to: ScanCanvasZoom.zoomOut(from: zoomScale),
                                             around: nil,
                                             fittedRect: lastCanvasFittedRect,
-                                            viewportSize: lastCanvasViewportSize
+                                            availableRect: lastCanvasAvailableRect,
+                                            canvasBounds: lastCanvasBounds
                                         )
                                     }
                                 } label: {
@@ -350,7 +389,8 @@ public struct ScanStudioView: View {
                                             to: ScanCanvasZoom.zoomIn(from: zoomScale),
                                             around: nil,
                                             fittedRect: lastCanvasFittedRect,
-                                            viewportSize: lastCanvasViewportSize
+                                            availableRect: lastCanvasAvailableRect,
+                                            canvasBounds: lastCanvasBounds
                                         )
                                     }
                                 } label: {
@@ -362,30 +402,46 @@ public struct ScanStudioView: View {
                                 .disabled(zoomScale >= ScanCanvasZoom.maxScale - 0.001)
                                 .help("Zoom In (⌘+ or Scroll Up)")
 
-                                if isZoomedFramingActive {
+                                if hasAnyZoomedPage {
                                     Rectangle()
                                         .fill(Color.primary.opacity(0.14))
                                         .frame(width: 1, height: 14)
                                         .padding(.horizontal, 2)
 
-                                    Button {
-                                        applyCurrentZoomToSelectedPage()
-                                    } label: {
-                                        Label("Apply", systemImage: zoomScale > 1.0 ? "crop" : "arrow.down.right.and.arrow.up.left")
-                                            .font(.system(size: 11, weight: .medium))
-                                            .padding(.horizontal, 6)
-                                            .frame(height: 22)
+                                    if isZoomedFramingActive {
+                                        Button {
+                                            applyCurrentZoomToSelectedPage()
+                                        } label: {
+                                            Label("Apply", systemImage: zoomScale > 1.0 ? "crop" : "arrow.down.right.and.arrow.up.left")
+                                                .font(.system(size: 11, weight: .medium))
+                                                .padding(.horizontal, 6)
+                                                .frame(height: 22)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .background(Color.primary.opacity(0.08), in: Capsule())
+                                        .help(zoomScale > 1.0
+                                            ? "Apply zoomed-in close-up framing to this page (Reset restores full scan)"
+                                            : "Shrink this scan onto a white page with margins (Reset restores full size)")
                                     }
-                                    .buttonStyle(.plain)
-                                    .background(Color.primary.opacity(0.08), in: Capsule())
-                                    .help(zoomScale > 1.0
-                                        ? "Apply zoomed-in close-up framing to this page (Reset restores full scan)"
-                                        : "Shrink this scan onto a white page with margins (Reset restores full size)")
+
+                                    if zoomedPages.count > 1 || (!isZoomedFramingActive && hasAnyZoomedPage) {
+                                        Button {
+                                            applyAllZoomedPages()
+                                        } label: {
+                                            Label("Apply All (\(zoomedPages.count))", systemImage: "checkmark.rectangle.stack")
+                                                .font(.system(size: 11, weight: .medium))
+                                                .padding(.horizontal, 6)
+                                                .frame(height: 22)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .background(Color.primary.opacity(0.08), in: Capsule())
+                                        .help("Apply saved zoom framing to all \(zoomedPages.count) zoomed pages at once")
+                                    }
 
                                     Button {
-                                        saveScannedDocument(preferZoomedView: true)
+                                        saveScannedDocument()
                                     } label: {
-                                        Label("Save View…", systemImage: "square.and.arrow.down")
+                                        Label(zoomedPages.count > 1 ? "Save Views…" : "Save View…", systemImage: "square.and.arrow.down")
                                             .font(.system(size: 11, weight: .semibold))
                                             .foregroundStyle(.white)
                                             .padding(.horizontal, 8)
@@ -393,7 +449,9 @@ public struct ScanStudioView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .background(Color.accentColor, in: Capsule())
-                                    .help("Save the currently zoomed view directly to a file")
+                                    .help(zoomedPages.count > 1
+                                        ? "Save all pages combining all \(zoomedPages.count) zoomed views and per-page settings"
+                                        : "Save with the zoomed view and all page settings applied")
                                 }
                             }
                             .padding(.horizontal, 8)
@@ -401,7 +459,7 @@ public struct ScanStudioView: View {
                             .background(.regularMaterial, in: Capsule())
                             .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75))
                             .shadow(color: .black.opacity(0.16), radius: 6, y: 2)
-                            .animation(.easeOut(duration: 0.14), value: isZoomedFramingActive)
+                            .animation(.easeOut(duration: 0.14), value: hasAnyZoomedPage)
                             .padding(12)
                         }
                     }
@@ -513,13 +571,24 @@ public struct ScanStudioView: View {
                                 store.selectedScannedPageID = page.id
                             } label: {
                                 VStack(spacing: 4) {
-                                    if let cg = ScanImageProcessor.renderProcessedCGImage(for: page, maxDimension: 180) {
-                                        Image(nsImage: NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
-                                            .resizable()
-                                            .scaledToFill()
-                                            .frame(width: 50, height: 64)
-                                            .clipped()
-                                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                                    ZStack(alignment: .topTrailing) {
+                                        if let cg = ScanImageProcessor.renderProcessedCGImage(for: page, maxDimension: 180) {
+                                            Image(nsImage: NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
+                                                .resizable()
+                                                .scaledToFill()
+                                                .frame(width: 50, height: 64)
+                                                .clipped()
+                                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                                        }
+                                        if page.viewportState.isZoomed {
+                                            Text("\(page.viewportState.zoomPercent)%")
+                                                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 3.5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.accentColor, in: Capsule())
+                                                .padding(2)
+                                        }
                                     }
                                     Text("P\(page.pageNumber)")
                                         .font(.system(size: 10, weight: isSelected ? .bold : .medium))
@@ -712,8 +781,15 @@ public struct ScanStudioView: View {
         } label: { Label("Copy", systemImage: "doc.on.doc") }
 
         Button {
-            store.sendScannedPageToPrintStudio(page)
+            if store.scannedPages.count > 1 && stitchAsSingleDocument {
+                store.sendScannedPagesToPrintStudio(store.scannedPages, applyLiveZoom: true)
+            } else {
+                store.sendScannedPageToPrintStudio(page)
+            }
         } label: { Label("Print", systemImage: "printer") }
+            .help(store.scannedPages.count > 1 && stitchAsSingleDocument
+                ? "Send all \(store.scannedPages.count) stitched pages (with all edits & zooms) to Print Studio"
+                : "Send Page \(page.pageNumber) to Print Studio")
 
         Button {
             saveScannedDocument()
@@ -1112,16 +1188,16 @@ public struct ScanStudioView: View {
                             }
                         }
 
-                        if let est = ScanImageProcessor.estimatedOutputPixels(
+                        let outputDesc = ScanImageProcessor.estimatedOutputDescription(
                             for: store.scannedPages,
                             format: exportFormat,
                             stitchAsSingleDocument: stitchAsSingleDocument,
-                            outputScale: exportScale.factor
-                        ) {
-                            let suffix = exportScale == .percent100
-                                ? (exportFormat == .pdf && store.scannedPages.count > 1 ? "per page" : "original size")
-                                : "resized file · same framing"
-                            Text("Output: \(est.width) × \(est.height) px (\(suffix))")
+                            outputScale: exportScale.factor,
+                            applyLiveZoom: true
+                        )
+                        if !outputDesc.isEmpty {
+                            let suffix = exportScale == .percent100 ? "" : " · resized file"
+                            Text("Output: \(outputDesc)\(suffix)")
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1139,6 +1215,17 @@ public struct ScanStudioView: View {
                         }
                         .toggleStyle(.switch)
                         .controlSize(.small)
+
+                        if store.scannedPages.count > 1 {
+                            let summary = ScanImageProcessor.combinedSettingsSummary(
+                                for: store.scannedPages,
+                                includeLiveZoom: true
+                            )
+                            Text("Includes all page settings: \(summary)")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
 
                         HStack(spacing: 8) {
                             Button("Clear All", role: .destructive) {
@@ -1173,29 +1260,89 @@ public struct ScanStudioView: View {
     }
 
     private func resetZoom() {
-        zoomScale = 1.0
-        panOffset = .zero
         panDragStart = nil
+        store.updateSelectedScannedPage { $0.viewportState = .identity }
+    }
+
+    private func updateSelectedPageViewport(
+        scale: CGFloat,
+        pan: CGSize,
+        fittedRect: CGRect,
+        availableRect: CGRect,
+        canvasBounds: CGRect
+    ) {
+        let clampedScale = ScanCanvasZoom.clampScale(scale)
+        let isIdentity = abs(clampedScale - 1.0) <= 0.005 && abs(pan.width) < 0.5 && abs(pan.height) < 0.5
+        let effectiveFitted = fittedRect.width > 1 ? fittedRect : lastCanvasFittedRect
+        let effectiveAvailable = availableRect.width > 1 ? availableRect : lastCanvasAvailableRect
+        let effectiveBounds = canvasBounds.width > 1 ? canvasBounds : lastCanvasBounds
+        store.updateSelectedScannedPage { page in
+            if isIdentity {
+                page.viewportState = .identity
+            } else {
+                page.viewportState = ScanViewportState(
+                    zoomScale: Double(clampedScale),
+                    panX: Double(pan.width),
+                    panY: Double(pan.height),
+                    fittedRect: effectiveFitted,
+                    availableRect: effectiveAvailable,
+                    canvasBounds: effectiveBounds
+                )
+            }
+        }
+    }
+
+    private func syncCanvasGeometry(
+        fittedRect: CGRect,
+        availableRect: CGRect,
+        canvasBounds: CGRect
+    ) {
+        lastCanvasFittedRect = fittedRect
+        lastCanvasAvailableRect = availableRect
+        lastCanvasViewportSize = availableRect.size
+        lastCanvasBounds = canvasBounds
+
+        guard !isCropping, let page = selectedPage, page.viewportState.isZoomed else { return }
+        let vp = page.viewportState
+        let changed = abs(vp.fittedW - Double(fittedRect.width)) > 0.5
+            || abs(vp.fittedH - Double(fittedRect.height)) > 0.5
+            || abs(vp.boundsW - Double(canvasBounds.width)) > 0.5
+            || abs(vp.boundsH - Double(canvasBounds.height)) > 0.5
+        guard changed else { return }
+        updateSelectedPageViewport(
+            scale: CGFloat(vp.zoomScale),
+            pan: vp.panOffset,
+            fittedRect: fittedRect,
+            availableRect: availableRect,
+            canvasBounds: canvasBounds
+        )
     }
 
     private func applyZoom(
         to targetScale: CGFloat,
         around anchor: CGPoint?,
         fittedRect: CGRect,
-        viewportSize: CGSize
+        availableRect: CGRect,
+        canvasBounds: CGRect
     ) {
         let effectiveFitted = fittedRect.width > 1 ? fittedRect : CGRect(x: 0, y: 0, width: 400, height: 500)
-        let effectiveViewport = viewportSize.width > 1 ? viewportSize : effectiveFitted.size
+        let effectiveAvailable = availableRect.width > 1 ? availableRect : effectiveFitted
+        let effectiveBounds = canvasBounds.width > 1 ? canvasBounds : effectiveAvailable
         let result = ScanCanvasZoom.zoomed(
             currentScale: zoomScale,
             currentPan: panOffset,
             to: targetScale,
             around: anchor,
             fittedRect: effectiveFitted,
-            viewportSize: effectiveViewport
+            viewportSize: effectiveAvailable.size
         )
-        zoomScale = result.scale
-        panOffset = result.pan
+        updateSelectedPageViewport(
+            scale: result.scale,
+            pan: result.pan,
+            fittedRect: effectiveFitted,
+            availableRect: effectiveAvailable,
+            canvasBounds: effectiveBounds
+        )
     }
 
     private static func intensityLabel(_ level: Int) -> String {
@@ -1224,7 +1371,8 @@ public struct ScanStudioView: View {
     }
 
     private func copySelectedPageToClipboard() {
-        guard let page = selectedPage, let cg = ScanImageProcessor.renderProcessedCGImage(for: page) else { return }
+        guard let page = selectedPage,
+              let cg = ScanImageProcessor.renderProcessedCGImage(for: page.withLiveZoomApplied()) else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.writeObjects([NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))])
@@ -1258,37 +1406,18 @@ public struct ScanStudioView: View {
         }
     }
 
-    private func pageWithCurrentZoomApplied(_ page: ScannedPage) -> ScannedPage {
-        guard isZoomedFramingActive else { return page }
-        let fitted = lastCanvasFittedRect.width > 1 ? lastCanvasFittedRect : CGRect(x: 0, y: 0, width: 400, height: 500)
-        let available = lastCanvasAvailableRect.width > 1 ? lastCanvasAvailableRect : fitted
-        let bounds = lastCanvasBounds.width > 1 ? lastCanvasBounds : available
-        let framing = ScanCanvasZoom.appliedFraming(
-            cropRect: page.cropRect,
-            contentScale: page.contentScale,
-            zoomScale: zoomScale,
-            panOffset: panOffset,
-            fittedRect: fitted,
-            availableRect: available,
-            canvasBounds: bounds
-        )
-        var copy = page
-        copy.cropRect = framing.cropRect
-        copy.contentScale = framing.contentScale
-        return copy
-    }
-
     private func applyCurrentZoomToSelectedPage() {
-        guard let page = selectedPage, isZoomedFramingActive else { return }
-        let pct = Int((zoomScale * 100).rounded())
-        let wasZoomedIn = zoomScale > 1.0
-        let framed = pageWithCurrentZoomApplied(page)
-        store.updateSelectedScannedPage {
-            $0.cropRect = framed.cropRect
-            $0.contentScale = framed.contentScale
-        }
+        guard let page = selectedPage, page.viewportState.isZoomed else { return }
+        let pct = page.viewportState.zoomPercent
+        let wasZoomedIn = page.viewportState.zoomScale > 1.0
+        let framed = page.withLiveZoomApplied()
         withAnimation(.easeOut(duration: 0.14)) {
-            resetZoom()
+            panDragStart = nil
+            store.updateSelectedScannedPage {
+                $0.cropRect = framed.cropRect
+                $0.contentScale = framed.contentScale
+                $0.viewportState = .identity
+            }
         }
         if wasZoomedIn {
             exportBanner = "Applied zoomed-in framing (\(pct)%) to Page \(page.pageNumber). Click Reset to restore full scan."
@@ -1298,15 +1427,17 @@ public struct ScanStudioView: View {
         }
     }
 
-    private func exportPagesList(applyZoomedView: Bool) -> [ScannedPage] {
-        guard applyZoomedView, isZoomedFramingActive, let active = selectedPage else {
-            return store.scannedPages
+    private func applyAllZoomedPages() {
+        panDragStart = nil
+        let count = withAnimation(.easeOut(duration: 0.14)) {
+            store.applyAllZoomedPagesFraming()
         }
-        let framed = pageWithCurrentZoomApplied(active)
-        return store.scannedPages.map { $0.id == active.id ? framed : $0 }
+        if count > 0 {
+            exportBanner = "Applied zoom framing to all \(count) zoomed page\(count == 1 ? "" : "s"). Click Reset on any page to restore."
+        }
     }
 
-    private func saveScannedDocument(preferZoomedView: Bool = false) {
+    private func saveScannedDocument() {
         guard !store.scannedPages.isEmpty else { return }
         let panel = NSSavePanel()
         let formatter = DateFormatter()
@@ -1317,16 +1448,20 @@ public struct ScanStudioView: View {
         panel.allowedContentTypes = [Self.utType(for: currentFmt)]
         panel.canCreateDirectories = true
 
-        let zoomContext: SaveExportAccessoryController.ZoomViewContext? = {
-            guard isZoomedFramingActive, let active = selectedPage else { return nil }
-            return .init(
-                pageNumber: active.pageNumber,
-                zoomPercent: Int((zoomScale * 100).rounded()),
-                isZoomedOut: zoomScale < 1.0,
-                initiallyEnabled: preferZoomedView
-            )
+        let activeZoomed = store.scannedPages.filter(\.viewportState.isZoomed)
+        let zoomContext: SaveExportAccessoryController.MultiPageZoomContext? = {
+            guard !isCropping, !activeZoomed.isEmpty else { return nil }
+            let entries = activeZoomed.map {
+                SaveExportAccessoryController.MultiPageZoomContext.PageZoomEntry(
+                    pageNumber: $0.pageNumber,
+                    zoomPercent: $0.viewportState.zoomPercent,
+                    isZoomedOut: $0.viewportState.zoomScale < 1.0
+                )
+            }
+            // Checked by default so joint exports & stitched documents automatically combine all page zooms
+            return .init(entries: entries, initiallyEnabled: true)
         }()
-        var useZoomedView = zoomContext?.initiallyEnabled ?? false
+        var applyAllZooms = zoomContext?.initiallyEnabled ?? false
 
         let accessory = SaveExportAccessoryController(
             panel: panel,
@@ -1336,14 +1471,19 @@ public struct ScanStudioView: View {
             initialStitch: stitchAsSingleDocument,
             zoomContext: zoomContext,
             estimateDimensions: { fmt, stitch, scale, applyZoom in
-                let targetPages = exportPagesList(applyZoomedView: applyZoom)
-                guard let est = ScanImageProcessor.estimatedOutputPixels(
-                    for: targetPages,
+                ScanImageProcessor.estimatedOutputDescription(
+                    for: store.scannedPages,
                     format: fmt,
                     stitchAsSingleDocument: stitch,
-                    outputScale: scale.factor
-                ) else { return "" }
-                return "\(est.width) × \(est.height) px"
+                    outputScale: scale.factor,
+                    applyLiveZoom: applyZoom
+                )
+            },
+            summarizeCombinedSettings: { applyZoom in
+                ScanImageProcessor.combinedSettingsSummary(
+                    for: store.scannedPages,
+                    includeLiveZoom: applyZoom
+                )
             },
             onFormatChanged: { newFmt in
                 exportFormatRaw = newFmt.rawValue
@@ -1355,7 +1495,7 @@ public struct ScanStudioView: View {
                 stitchAsSingleDocument = newStitch
             },
             onZoomViewChanged: { enabled in
-                useZoomedView = enabled
+                applyAllZooms = enabled
             }
         )
         panel.accessoryView = accessory.view
@@ -1367,19 +1507,26 @@ public struct ScanStudioView: View {
             let chosenFormat = exportFormat
             let chosenScale = exportScale
             let chosenStitch = stitchAsSingleDocument
-            let pagesToExport = exportPagesList(applyZoomedView: useZoomedView)
+            let pagesSnapshot = store.scannedPages
             do {
                 try ScanImageProcessor.exportPages(
-                    pagesToExport,
+                    pagesSnapshot,
                     format: chosenFormat,
                     stitchAsSingleDocument: chosenStitch,
                     outputScale: chosenScale.factor,
+                    applyLiveZoom: applyAllZooms,
                     to: url
                 )
-                let n = pagesToExport.count
+                let n = pagesSnapshot.count
                 var details: [String] = []
                 if chosenScale != .percent100 { details.append("\(chosenScale.rawValue)% size") }
-                if useZoomedView, let zc = zoomContext { details.append("\(zc.zoomPercent)% view") }
+                if applyAllZooms, let zc = zoomContext {
+                    if zc.entries.count == 1 {
+                        details.append("P\(zc.entries[0].pageNumber) \(zc.entries[0].zoomPercent)% zoom")
+                    } else {
+                        details.append("all \(zc.entries.count) page zooms")
+                    }
+                }
                 let detailSuffix = details.isEmpty ? "" : " (\(details.joined(separator: ", ")))"
 
                 if n > 1 && !chosenStitch {
@@ -1604,15 +1751,32 @@ private struct InteractiveCropOverlay: View {
     }
 }
 
-// MARK: - Native NSSavePanel Format, Output Size, Stitch & Zoom View Accessory View
+// MARK: - Native NSSavePanel Format, Output Size, Stitch & Multi-Page Zoom Accessory View
 
 @MainActor
 private final class SaveExportAccessoryController: NSObject {
-    struct ZoomViewContext {
-        let pageNumber: Int
-        let zoomPercent: Int
-        let isZoomedOut: Bool
+    struct MultiPageZoomContext {
+        struct PageZoomEntry {
+            let pageNumber: Int
+            let zoomPercent: Int
+            let isZoomedOut: Bool
+        }
+        let entries: [PageZoomEntry]
         let initiallyEnabled: Bool
+
+        func checkboxTitle(totalPageCount: Int) -> String {
+            if entries.count == 1, let only = entries.first {
+                let modeHint = only.isZoomedOut ? "shrunk on white page" : "close-up framing"
+                if totalPageCount > 1 {
+                    return "Apply Page \(only.pageNumber) zoom (\(only.zoomPercent)% — \(modeHint)) to export"
+                } else {
+                    return "Save zoomed view (\(only.zoomPercent)% — \(modeHint))"
+                }
+            }
+            let previewList = entries.prefix(3).map { "P\($0.pageNumber): \($0.zoomPercent)%" }.joined(separator: ", ")
+            let more = entries.count > 3 ? ", …" : ""
+            return "Apply zoomed framing for all \(entries.count) zoomed pages (\(previewList)\(more))"
+        }
     }
 
     let view: NSView
@@ -1623,7 +1787,9 @@ private final class SaveExportAccessoryController: NSObject {
     private let dimensionsLabel = NSTextField(labelWithString: "")
     private let stitchCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let zoomViewCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private let combinedSummaryLabel = NSTextField(wrappingLabelWithString: "")
     private let estimateDimensions: (ScanExportFormat, Bool, ScanExportScale, Bool) -> String
+    private let summarizeCombinedSettings: (Bool) -> String
     private let onFormatChanged: (ScanExportFormat) -> Void
     private let onScaleChanged: (ScanExportScale) -> Void
     private let onStitchChanged: (Bool) -> Void
@@ -1639,8 +1805,9 @@ private final class SaveExportAccessoryController: NSObject {
         initialFormat: ScanExportFormat,
         initialScale: ScanExportScale,
         initialStitch: Bool,
-        zoomContext: ZoomViewContext?,
+        zoomContext: MultiPageZoomContext?,
         estimateDimensions: @escaping (ScanExportFormat, Bool, ScanExportScale, Bool) -> String,
+        summarizeCombinedSettings: @escaping (Bool) -> String,
         onFormatChanged: @escaping (ScanExportFormat) -> Void,
         onScaleChanged: @escaping (ScanExportScale) -> Void,
         onStitchChanged: @escaping (Bool) -> Void,
@@ -1653,6 +1820,7 @@ private final class SaveExportAccessoryController: NSObject {
         self.stitchEnabled = initialStitch
         self.zoomViewEnabled = zoomContext?.initiallyEnabled ?? false
         self.estimateDimensions = estimateDimensions
+        self.summarizeCombinedSettings = summarizeCombinedSettings
         self.onFormatChanged = onFormatChanged
         self.onScaleChanged = onScaleChanged
         self.onStitchChanged = onStitchChanged
@@ -1661,7 +1829,8 @@ private final class SaveExportAccessoryController: NSObject {
         var height: CGFloat = 72
         if pageCount > 1 { height += 26 }
         if zoomContext != nil { height += 26 }
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: height))
+        if pageCount > 1 { height += 26 }
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 470, height: height))
         self.view = container
         super.init()
 
@@ -1694,6 +1863,7 @@ private final class SaveExportAccessoryController: NSObject {
 
         dimensionsLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         dimensionsLabel.textColor = .secondaryLabelColor
+        dimensionsLabel.lineBreakMode = .byTruncatingTail
         dimensionsLabel.translatesAutoresizingMaskIntoConstraints = false
 
         container.addSubview(formatLabel)
@@ -1718,6 +1888,7 @@ private final class SaveExportAccessoryController: NSObject {
             scalePopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 145),
 
             dimensionsLabel.leadingAnchor.constraint(equalTo: scalePopup.trailingAnchor, constant: 10),
+            dimensionsLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14),
             dimensionsLabel.centerYAnchor.constraint(equalTo: scalePopup.centerYAnchor),
         ]
 
@@ -1742,21 +1913,32 @@ private final class SaveExportAccessoryController: NSObject {
             zoomViewCheckbox.target = self
             zoomViewCheckbox.action = #selector(zoomViewDidChange)
             zoomViewCheckbox.translatesAutoresizingMaskIntoConstraints = false
-            let modeHint = zc.isZoomedOut ? "shrunk on white page" : "close-up framing"
-            if pageCount > 1 {
-                zoomViewCheckbox.title = "Apply Page \(zc.pageNumber) zoom (\(zc.zoomPercent)% — \(modeHint)) to export"
-            } else {
-                zoomViewCheckbox.title = "Save zoomed view (\(zc.zoomPercent)% — \(modeHint))"
-            }
+            zoomViewCheckbox.title = zc.checkboxTitle(totalPageCount: pageCount)
             container.addSubview(zoomViewCheckbox)
             constraints += [
                 zoomViewCheckbox.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
                 zoomViewCheckbox.topAnchor.constraint(equalTo: bottomAnchor, constant: 8),
             ]
+            bottomAnchor = zoomViewCheckbox.bottomAnchor
+        }
+
+        if pageCount > 1 {
+            combinedSummaryLabel.font = .systemFont(ofSize: 11)
+            combinedSummaryLabel.textColor = .secondaryLabelColor
+            combinedSummaryLabel.maximumNumberOfLines = 2
+            combinedSummaryLabel.lineBreakMode = .byTruncatingTail
+            combinedSummaryLabel.preferredMaxLayoutWidth = 438
+            combinedSummaryLabel.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(combinedSummaryLabel)
+            constraints += [
+                combinedSummaryLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+                combinedSummaryLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -16),
+                combinedSummaryLabel.topAnchor.constraint(equalTo: bottomAnchor, constant: 7),
+            ]
         }
 
         NSLayoutConstraint.activate(constraints)
-        refreshDimensionsLabel()
+        refreshDynamicLabels()
     }
 
     private func updateStitchTitle() {
@@ -1767,8 +1949,12 @@ private final class SaveExportAccessoryController: NSObject {
         }
     }
 
-    private func refreshDimensionsLabel() {
+    private func refreshDynamicLabels() {
         dimensionsLabel.stringValue = estimateDimensions(selectedFormat, stitchEnabled, selectedScale, zoomViewEnabled)
+        if pageCount > 1 {
+            let summary = summarizeCombinedSettings(zoomViewEnabled)
+            combinedSummaryLabel.stringValue = "All page edits combined: \(summary)"
+        }
     }
 
     @objc private func formatDidChange() {
@@ -1777,7 +1963,7 @@ private final class SaveExportAccessoryController: NSObject {
         selectedFormat = fmt
         onFormatChanged(fmt)
         updateStitchTitle()
-        refreshDimensionsLabel()
+        refreshDynamicLabels()
 
         if let panel {
             let utType: UTType = switch fmt {
@@ -1800,18 +1986,18 @@ private final class SaveExportAccessoryController: NSObject {
         let sc = ScanExportScale(rawValue: tag) ?? .percent100
         selectedScale = sc
         onScaleChanged(sc)
-        refreshDimensionsLabel()
+        refreshDynamicLabels()
     }
 
     @objc private func stitchDidChange() {
         stitchEnabled = (stitchCheckbox.state == .on)
         onStitchChanged(stitchEnabled)
-        refreshDimensionsLabel()
+        refreshDynamicLabels()
     }
 
     @objc private func zoomViewDidChange() {
         zoomViewEnabled = (zoomViewCheckbox.state == .on)
         onZoomViewChanged(zoomViewEnabled)
-        refreshDimensionsLabel()
+        refreshDynamicLabels()
     }
 }

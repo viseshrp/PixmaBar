@@ -1612,7 +1612,8 @@ public final class PrinterStore {
     }
 
     public func sendScannedPageToPrintStudio(_ page: ScannedPage) {
-        guard let cg = ScanImageProcessor.renderProcessedCGImage(for: page) else { return }
+        let resolved = page.withLiveZoomApplied()
+        guard let cg = ScanImageProcessor.renderProcessedCGImage(for: resolved) else { return }
         let rep = NSBitmapImageRep(cgImage: cg)
         guard let jpegData = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.92]) else { return }
         let src = PrintDocumentSource.rawImageData(jpegData, suggestedName: "Scanned Page \(page.pageNumber).jpg")
@@ -1625,6 +1626,31 @@ public final class PrinterStore {
         printStatusBanner = "Loaded Scanned Page \(page.pageNumber) into Print Studio."
         selectedTab = .print
         updatePrintPreview()
+    }
+
+    public func sendScannedPagesToPrintStudio(_ pages: [ScannedPage], applyLiveZoom: Bool = true) {
+        guard !pages.isEmpty else { return }
+        if pages.count == 1 {
+            sendScannedPageToPrintStudio(pages[0])
+            return
+        }
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PixmaBar_Stitched_Scan_\(pages.count)p.pdf")
+        do {
+            try ScanImageProcessor.exportPages(
+                pages,
+                format: .pdf,
+                stitchAsSingleDocument: true,
+                applyLiveZoom: applyLiveZoom,
+                to: tempURL
+            )
+            loadPrintDocument(url: tempURL)
+            printStatusBanner = "Loaded \(pages.count) combined scanned pages (all edits & zooms applied) into Print Studio."
+            selectedTab = .print
+        } catch {
+            scanProgressIsError = true
+            scanProgressMessage = "Could not prepare combined scan for printing: \(error.localizedDescription)"
+        }
     }
 
     public func updatePrintPreview(maxPixelHeight: Int = 2400) {
@@ -1919,6 +1945,16 @@ public final class PrinterStore {
         guard let id = selectedScannedPageID,
               let idx = scannedPages.firstIndex(where: { $0.id == id }) else { return }
         transform(&scannedPages[idx])
+    }
+
+    @discardableResult
+    public func applyAllZoomedPagesFraming() -> Int {
+        var appliedCount = 0
+        for i in scannedPages.indices where scannedPages[i].viewportState.isZoomed {
+            scannedPages[i] = scannedPages[i].withLiveZoomApplied()
+            appliedCount += 1
+        }
+        return appliedCount
     }
 
     public func applySelectedPageFilterToAllPages() {
