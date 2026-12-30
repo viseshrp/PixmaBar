@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-RAW_VERSION="${PIXMABAR_VERSION:-1.1.0}"
+RAW_VERSION="${PIXMABAR_VERSION:-1.2.0}"
 TAG="v${RAW_VERSION#v}"
 UNIVERSAL="${PIXMABAR_UNIVERSAL:-0}"
 ARCH_LABEL="macOS-$(uname -m)"
