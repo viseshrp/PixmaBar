@@ -187,6 +187,12 @@ struct URFRasterEncoderTests {
         #expect(decoded[0].width == 2400)
         #expect(decoded[0].height == 3600)
         #expect(decoded[0].duplex == 1)
+
+        // Verify Retina-crisp default preview height (2400px) and zoom upgrade (3600px)
+        let defaultPreview = try DocumentRasterizer.renderPreviewImage(source: .pdf(tmpPDF), pageIndex: 0, settings: settings)
+        #expect(defaultPreview.height == 2400)
+        let zoomedPreview = try DocumentRasterizer.renderPreviewImage(source: .pdf(tmpPDF), pageIndex: 0, settings: settings, previewMaxPixelHeight: 3600)
+        #expect(zoomedPreview.height == 3600)
     }
 }
 

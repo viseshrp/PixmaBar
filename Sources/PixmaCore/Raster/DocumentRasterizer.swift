@@ -74,12 +74,13 @@ public enum DocumentRasterizer {
         source: PrintDocumentSource,
         pageIndex: Int,
         settings: PrintJobSettings,
-        previewMaxPixelHeight: Int = 900
+        previewMaxPixelHeight: Int = 2400
     ) throws -> CGImage {
         let target600 = settings.mediaSize.pixelSize600DPI
-        let scale = Double(previewMaxPixelHeight) / Double(target600.height)
+        let clampedHeight = min(target600.height, max(64, previewMaxPixelHeight))
+        let scale = Double(clampedHeight) / Double(target600.height)
         let w = max(64, Int((Double(target600.width) * scale).rounded()))
-        let h = max(64, previewMaxPixelHeight)
+        let h = clampedHeight
         let dpi = 600.0 * scale
 
         let raw = try renderSinglePageToCGImage(
@@ -233,6 +234,10 @@ public enum DocumentRasterizer {
         // Fill crisp white background
         ctx.setFillColor(isGray ? CGColor(gray: 1.0, alpha: 1.0) : CGColor(red: 1, green: 1, blue: 1, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsFontSmoothing(true)
+        ctx.setShouldSmoothFonts(true)
         ctx.interpolationQuality = .high
 
         let targetRect = computePrintableRect(width: width, height: height, dpi: dpi, settings: settings)

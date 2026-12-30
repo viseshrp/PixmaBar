@@ -175,6 +175,8 @@ public struct ScanStudioView: View {
 
                         ZStack(alignment: .topLeading) {
                             Image(nsImage: NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
+                                .interpolation(.high)
+                                .antialiased(true)
                                 .resizable()
                                 .frame(width: displayRect.width, height: displayRect.height)
                                 .clipShape(RoundedRectangle(cornerRadius: isCropping ? 2 : 4))
@@ -227,7 +229,7 @@ public struct ScanStudioView: View {
                                 }
                         )
                         .background(
-                            ScanCanvasEventMonitor(
+                            CanvasZoomEventMonitor(
                                 isActive: true,
                                 onScrollZoom: { factor, cursorPt in
                                     applyZoom(
@@ -1400,151 +1402,6 @@ private struct InteractiveCropOverlay: View {
             .onEnded { _ in
                 dragStartCrop = nil
             }
-    }
-}
-
-// MARK: - Native AppKit Scroll-Wheel, Pinch & Keyboard Shortcut Monitor for Scan Canvas
-
-private struct ScanCanvasEventMonitor: NSViewRepresentable {
-    var isActive: Bool
-    var onScrollZoom: (CGFloat, CGPoint) -> Void
-    var onZoomIn: () -> Void
-    var onZoomOut: () -> Void
-    var onZoomReset: () -> Void
-    var onSaveAs: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        context.coordinator.attach(to: view)
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        context.coordinator.parent = self
-        context.coordinator.attach(to: nsView)
-    }
-
-    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
-        coordinator.detach()
-    }
-
-    @MainActor
-    final class Coordinator {
-        var parent: ScanCanvasEventMonitor
-        private weak var hostView: NSView?
-        private nonisolated(unsafe) var monitorToken: Any?
-
-        init(parent: ScanCanvasEventMonitor) {
-            self.parent = parent
-        }
-
-        func attach(to view: NSView) {
-            hostView = view
-            guard monitorToken == nil else { return }
-            monitorToken = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify, .keyDown]) { [weak self] event in
-                self?.handle(event) ?? event
-            }
-        }
-
-        func detach() {
-            if let token = monitorToken {
-                NSEvent.removeMonitor(token)
-                monitorToken = nil
-            }
-            hostView = nil
-        }
-
-        deinit {
-            if let token = monitorToken {
-                NSEvent.removeMonitor(token)
-            }
-        }
-
-        private func handle(_ event: NSEvent) -> NSEvent? {
-            guard parent.isActive,
-                  let view = hostView,
-                  let window = view.window,
-                  !view.isHiddenOrHasHiddenAncestor,
-                  window.isVisible,
-                  window.attachedSheet == nil else {
-                return event
-            }
-
-            switch event.type {
-            case .scrollWheel:
-                guard event.window === window else { return event }
-                let localPt = view.convert(event.locationInWindow, from: nil)
-                guard view.bounds.contains(localPt) else { return event }
-                // Ignore trackpad coast/momentum tail to prevent zoom overshoot
-                if !event.momentumPhase.isEmpty { return nil }
-                let rawDelta = event.scrollingDeltaY
-                guard abs(rawDelta) > 0.001 else { return event }
-                let physicalDelta = event.isDirectionInvertedFromDevice ? -rawDelta : rawDelta
-                let factor: CGFloat
-                if event.hasPreciseScrollingDeltas {
-                    factor = CGFloat(exp(max(-0.45, min(0.45, physicalDelta * 0.008))))
-                } else {
-                    let steps = max(-6.0, min(6.0, physicalDelta))
-                    factor = CGFloat(pow(1.12, steps))
-                }
-                let swiftUIPoint = CGPoint(
-                    x: localPt.x,
-                    y: view.isFlipped ? localPt.y : (view.bounds.height - localPt.y)
-                )
-                parent.onScrollZoom(factor, swiftUIPoint)
-                return nil
-
-            case .magnify:
-                guard event.window === window else { return event }
-                let localPt = view.convert(event.locationInWindow, from: nil)
-                guard view.bounds.contains(localPt) else { return event }
-                let factor = max(0.5, 1.0 + event.magnification)
-                let swiftUIPoint = CGPoint(
-                    x: localPt.x,
-                    y: view.isFlipped ? localPt.y : (view.bounds.height - localPt.y)
-                )
-                parent.onScrollZoom(factor, swiftUIPoint)
-                return nil
-
-            case .keyDown:
-                guard window.isKeyWindow else { return event }
-                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-                let chars = event.charactersIgnoringModifiers ?? ""
-                let isEditingText = (window.firstResponder is NSText)
-
-                let isCommandOnly = mods.contains(.command) && !mods.contains(.control) && !mods.contains(.option)
-                let isBareKey = mods.subtracting([.shift, .numericPad]).isEmpty && !isEditingText
-
-                if isCommandOnly && (chars == "s" || chars == "S") {
-                    parent.onSaveAs()
-                    return nil
-                }
-
-                if isCommandOnly || isBareKey {
-                    switch chars {
-                    case "+", "=":
-                        parent.onZoomIn()
-                        return nil
-                    case "-", "_":
-                        parent.onZoomOut()
-                        return nil
-                    case "0":
-                        parent.onZoomReset()
-                        return nil
-                    default:
-                        break
-                    }
-                }
-                return event
-
-            default:
-                return event
-            }
-        }
     }
 }
 

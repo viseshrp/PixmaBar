@@ -8,6 +8,11 @@ import PixmaCore
 public struct PrintStudioView: View {
     @Bindable public var store: PrinterStore
     @State private var isDropTargeted: Bool = false
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var panDragStart: CGSize? = nil
+    @State private var lastFittedRect: CGRect = .zero
+    @State private var lastViewportSize: CGSize = .zero
 
     public init(store: PrinterStore) {
         self.store = store
@@ -53,6 +58,12 @@ public struct PrintStudioView: View {
         .onChange(of: store.blackAndWhiteOnlyMode) { _, _ in
             store.preflightResult = nil
             store.updatePrintPreview()
+        }
+        .onChange(of: store.printPreviewPageIndex) { _, _ in
+            resetZoom()
+        }
+        .onChange(of: store.printSource?.displayName) { _, _ in
+            resetZoom()
         }
     }
 
@@ -107,39 +118,205 @@ public struct PrintStudioView: View {
 
                 if let img = store.printPreviewImage {
                     let ptSize = store.printSettings.mediaSize.sizeInPoints
-                    let aspect = ptSize.width / max(1, ptSize.height)
-                    ZStack {
-                        Image(nsImage: img)
-                            .resizable()
-                            .aspectRatio(aspect, contentMode: .fit)
-                            .background(Color.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 3))
-                            .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
-                            .overlay {
-                                if !store.printSettings.effectiveBorderless {
-                                    // Subtle dashed printable-area guide
-                                    GeometryReader { g in
+                    GeometryReader { canvasGeo in
+                        let inset: CGFloat = 20
+                        let availableRect = CGRect(
+                            x: inset,
+                            y: inset,
+                            width: max(40, canvasGeo.size.width - inset * 2),
+                            height: max(40, canvasGeo.size.height - inset * 2)
+                        )
+                        let fittedRect = Self.aspectFitRect(imageSize: ptSize, in: availableRect)
+                        let clampedPan = ScanCanvasZoom.clampPan(
+                            panOffset,
+                            fittedSize: fittedRect.size,
+                            scale: zoomScale,
+                            viewportSize: availableRect.size
+                        )
+                        let scaledW = fittedRect.width * zoomScale
+                        let scaledH = fittedRect.height * zoomScale
+                        let displayRect = CGRect(
+                            x: fittedRect.midX - scaledW / 2 + clampedPan.width,
+                            y: fittedRect.midY - scaledH / 2 + clampedPan.height,
+                            width: scaledW,
+                            height: scaledH
+                        )
+
+                        ZStack(alignment: .topLeading) {
+                            Image(nsImage: img)
+                                .interpolation(.high)
+                                .antialiased(true)
+                                .resizable()
+                                .frame(width: displayRect.width, height: displayRect.height)
+                                .background(Color.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 3))
+                                .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+                                .overlay {
+                                    if !store.printSettings.effectiveBorderless {
                                         let d = store.printSettings.mediaSize.dimensionsHundredthsMM
                                         let m = store.printSettings.mediaSize.standardMarginsHundredthsMM
-                                        let l = g.size.width * CGFloat(m.left) / CGFloat(d.x)
-                                        let r = g.size.width * CGFloat(m.right) / CGFloat(d.x)
-                                        let t = g.size.height * CGFloat(m.top) / CGFloat(d.y)
-                                        let b = g.size.height * CGFloat(m.bottom) / CGFloat(d.y)
+                                        let l = displayRect.width * CGFloat(m.left) / CGFloat(d.x)
+                                        let r = displayRect.width * CGFloat(m.right) / CGFloat(d.x)
+                                        let t = displayRect.height * CGFloat(m.top) / CGFloat(d.y)
+                                        let b = displayRect.height * CGFloat(m.bottom) / CGFloat(d.y)
                                         Rectangle()
                                             .strokeBorder(Color.accentColor.opacity(0.38), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
                                             .padding(EdgeInsets(top: t, leading: l, bottom: b, trailing: r))
                                     }
                                 }
-                            }
-
-                        if store.isRenderingPreview {
-                            ProgressView()
-                                .controlSize(.regular)
-                                .padding(12)
-                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                                .position(x: displayRect.midX, y: displayRect.midY)
+                                .onTapGesture(count: 2) {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        if abs(zoomScale - 1.0) < 0.05 {
+                                            applyZoom(to: 2.0, around: nil, fittedRect: fittedRect, viewportSize: availableRect.size)
+                                        } else {
+                                            resetZoom()
+                                        }
+                                    }
+                                }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 2)
+                                .onChanged { value in
+                                    guard zoomScale > 1.01 else { return }
+                                    let start = panDragStart ?? clampedPan
+                                    if panDragStart == nil { panDragStart = start }
+                                    let proposed = CGSize(
+                                        width: start.width + value.translation.width,
+                                        height: start.height + value.translation.height
+                                    )
+                                    panOffset = ScanCanvasZoom.clampPan(
+                                        proposed,
+                                        fittedSize: fittedRect.size,
+                                        scale: zoomScale,
+                                        viewportSize: availableRect.size
+                                    )
+                                }
+                                .onEnded { _ in
+                                    panDragStart = nil
+                                }
+                        )
+                        .background(
+                            CanvasZoomEventMonitor(
+                                isActive: true,
+                                onScrollZoom: { factor, cursorPt in
+                                    applyZoom(
+                                        to: zoomScale * factor,
+                                        around: cursorPt,
+                                        fittedRect: fittedRect,
+                                        viewportSize: availableRect.size
+                                    )
+                                },
+                                onZoomIn: {
+                                    withAnimation(.easeOut(duration: 0.12)) {
+                                        applyZoom(
+                                            to: ScanCanvasZoom.zoomIn(from: zoomScale),
+                                            around: nil,
+                                            fittedRect: fittedRect,
+                                            viewportSize: availableRect.size
+                                        )
+                                    }
+                                },
+                                onZoomOut: {
+                                    withAnimation(.easeOut(duration: 0.12)) {
+                                        applyZoom(
+                                            to: ScanCanvasZoom.zoomOut(from: zoomScale),
+                                            around: nil,
+                                            fittedRect: fittedRect,
+                                            viewportSize: availableRect.size
+                                        )
+                                    }
+                                },
+                                onZoomReset: {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        resetZoom()
+                                    }
+                                }
+                            )
+                        )
+                        .onAppear {
+                            lastFittedRect = fittedRect
+                            lastViewportSize = availableRect.size
+                        }
+                        .onChange(of: fittedRect) { _, newRect in
+                            lastFittedRect = newRect
+                            lastViewportSize = availableRect.size
                         }
                     }
-                    .padding(22)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                    if store.isRenderingPreview {
+                        ProgressView()
+                            .controlSize(.regular)
+                            .padding(12)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    // Floating Zoom Controls Pill (Bottom-Right of Print Preview)
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            HStack(spacing: 4) {
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.12)) {
+                                        applyZoom(
+                                            to: ScanCanvasZoom.zoomOut(from: zoomScale),
+                                            around: nil,
+                                            fittedRect: lastFittedRect,
+                                            viewportSize: lastViewportSize
+                                        )
+                                    }
+                                } label: {
+                                    Image(systemName: "minus.magnifyingglass")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .frame(width: 24, height: 22)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(zoomScale <= ScanCanvasZoom.minScale + 0.001)
+                                .help("Zoom Out (⌘- or Scroll Down)")
+
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        resetZoom()
+                                    }
+                                } label: {
+                                    Text("\(Int((zoomScale * 100).rounded()))%")
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .monospacedDigit()
+                                        .frame(minWidth: 42, minHeight: 22)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Reset Zoom to Fit (⌘0 or Double-Click)")
+
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.12)) {
+                                        applyZoom(
+                                            to: ScanCanvasZoom.zoomIn(from: zoomScale),
+                                            around: nil,
+                                            fittedRect: lastFittedRect,
+                                            viewportSize: lastViewportSize
+                                        )
+                                    }
+                                } label: {
+                                    Image(systemName: "plus.magnifyingglass")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .frame(width: 24, height: 22)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(zoomScale >= ScanCanvasZoom.maxScale - 0.001)
+                                .help("Zoom In (⌘+ or Scroll Up)")
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.regularMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75))
+                            .shadow(color: .black.opacity(0.16), radius: 6, y: 2)
+                            .padding(12)
+                        }
+                    }
                 } else {
                     VStack(spacing: 10) {
                         Image(systemName: "arrow.down.doc")
@@ -579,6 +756,43 @@ public struct PrintStudioView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
+    }
+
+    private func resetZoom() {
+        zoomScale = 1.0
+        panOffset = .zero
+        panDragStart = nil
+    }
+
+    private func applyZoom(
+        to targetScale: CGFloat,
+        around anchor: CGPoint?,
+        fittedRect: CGRect,
+        viewportSize: CGSize
+    ) {
+        let effectiveFitted = fittedRect.width > 1 ? fittedRect : CGRect(x: 0, y: 0, width: 400, height: 500)
+        let effectiveViewport = viewportSize.width > 1 ? viewportSize : effectiveFitted.size
+        let result = ScanCanvasZoom.zoomed(
+            currentScale: zoomScale,
+            currentPan: panOffset,
+            to: targetScale,
+            around: anchor,
+            fittedRect: effectiveFitted,
+            viewportSize: effectiveViewport
+        )
+        zoomScale = result.scale
+        panOffset = result.pan
+        store.ensurePrintPreviewResolution(forZoomScale: result.scale)
+    }
+
+    private static func aspectFitRect(imageSize: CGSize, in bounds: CGRect) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0, bounds.width > 0, bounds.height > 0 else {
+            return bounds
+        }
+        let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
+        let w = imageSize.width * scale
+        let h = imageSize.height * scale
+        return CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
     }
 
     private func openFilePicker() {

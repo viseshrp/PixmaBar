@@ -335,6 +335,8 @@ public final class PrinterStore {
     @ObservationIgnored private var isStartingPush: Bool = false
     @ObservationIgnored private var logSubscriptionID: UUID?
     @ObservationIgnored private var hasFetchedIconForHost: String?
+    @ObservationIgnored private var printPreviewTask: Task<Void, Never>?
+    @ObservationIgnored private var currentPreviewMaxHeight: Int = 2400
 
     public init() {
         self.showAdvancedFeatures = UserDefaults.standard.bool(forKey: "pixmabar.showAdvanced")
@@ -1625,30 +1627,41 @@ public final class PrinterStore {
         updatePrintPreview()
     }
 
-    public func updatePrintPreview() {
+    public func updatePrintPreview(maxPixelHeight: Int = 2400) {
+        printPreviewTask?.cancel()
         guard let source = printSource else {
             printPreviewImage = nil
+            isRenderingPreview = false
             return
         }
         let pageIdx = max(0, min(printPreviewPageIndex, max(0, printTotalPages - 1)))
         let settingsSnapshot = effectivePrintSettings
+        currentPreviewMaxHeight = maxPixelHeight
         isRenderingPreview = true
 
-        Task.detached(priority: .userInitiated) {
+        printPreviewTask = Task.detached(priority: .userInitiated) {
             let rendered = try? DocumentRasterizer.renderPreviewImage(
                 source: source,
                 pageIndex: pageIdx,
                 settings: settingsSnapshot,
-                previewMaxPixelHeight: 820
+                previewMaxPixelHeight: maxPixelHeight
             )
+            guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 self.isRenderingPreview = false
                 if let cg = rendered {
                     self.printPreviewImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
                 }
             }
         }
+    }
+
+    /// Upgrades print preview resolution cleanly when the user zooms in closely on small text.
+    public func ensurePrintPreviewResolution(forZoomScale zoomScale: CGFloat) {
+        let desiredHeight = zoomScale > 1.6 ? 3600 : 2400
+        guard desiredHeight > currentPreviewMaxHeight, printSource != nil else { return }
+        updatePrintPreview(maxPixelHeight: desiredHeight)
     }
 
     /// 100% NON-DESTRUCTIVE dry-run: rasterizes locally + calls IPP `Validate-Job` without printing!
